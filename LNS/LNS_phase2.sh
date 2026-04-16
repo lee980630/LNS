@@ -28,7 +28,7 @@ export NDCG_WEIGHT="$ndcg_weight"
 # =============================================================================
 
 n_gpus=4
-export CUDA_VISIBLE_DEVICES=4,5,6,7
+export CUDA_VISIBLE_DEVICES=0,5,6,7
 
 # Ray 임시 디렉토리 설정 (AF_UNIX 경로 길이 제한 107바이트 대응)
 mkdir -p /tmp/ray_$USER
@@ -37,7 +37,7 @@ export RAY_TMPDIR=/tmp/ray_$USER
 
 # WandB 설정
 export WANDB_API_KEY=$WANDB_API_KEY
-export WANDB_PROJECT='gspo_phase2_revised'
+export WANDB_PROJECT='DDAI_revised'
 
 export SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK=True
 
@@ -66,7 +66,7 @@ max_turns=3
 search_url="http://163.239.28.21:5002/search"
 
 # 이미지 경로 설정 (프로젝트 루트 기준 상대 경로)
-local_image_root="./search_engine/corpus/img"
+local_image_root="./corpus/img"
 
 #Total max response length
 single_turn_max_response_length=2048
@@ -105,7 +105,7 @@ echo "=========================================="
 ulimit -n 65535
 
 PROJECT_DIR="$(pwd)"
-CONFIG_PATH="$PROJECT_DIR/examples/sglang_multiturn/config"
+CONFIG_PATH="$PROJECT_DIR/LNS/config"
 RUN_TS=$(date +%m%d_%H%M)
 
 
@@ -129,7 +129,7 @@ python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_batch_size=$train_batch_size \
     data.val_batch_size=32 \
-    data.max_prompt_length=256 \
+    data.max_prompt_length=1024 \
     data.max_response_length=$total_max_response_length \
     data.filter_overlong_prompts=True \
     data.truncation='error' \

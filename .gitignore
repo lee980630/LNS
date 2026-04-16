@@ -11,7 +11,8 @@
 # === 2. Data & Logs (Project Specific) ===
 /data/
 /agent_crops/
-/search_engine/corpus/
+/corpus/
+*.jpg
 
 **/logs/
 **/wandb/

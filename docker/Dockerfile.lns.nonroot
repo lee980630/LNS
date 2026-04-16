@@ -1,0 +1,17 @@
+FROM lns-verl:latest
+
+ARG USERNAME=hectorkorea
+ARG UID=1012
+ARG GID=1002
+
+RUN groupadd -g "${GID}" "${USERNAME}" \
+    && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash "${USERNAME}" \
+    && mkdir -p "/home/${USERNAME}/.cache" "/home/${USERNAME}/.local/bin" /workspace \
+    && chown -R "${UID}:${GID}" "/home/${USERNAME}" /workspace
+
+ENV HOME=/home/${USERNAME}
+ENV USER=${USERNAME}
+ENV PATH=/home/${USERNAME}/.local/bin:${PATH}
+
+WORKDIR /workspace
+USER ${UID}:${GID}
