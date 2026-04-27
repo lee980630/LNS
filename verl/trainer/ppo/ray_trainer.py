@@ -20,6 +20,7 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
+import re
 import uuid
 from collections import defaultdict
 from copy import deepcopy
@@ -450,7 +451,7 @@ class RayPPOTrainer:
         except Exception as e:
             print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
 
-    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path):
+    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, include_output=True):
         """Dump rollout/validation samples as JSONL."""
         def _json_safe(obj):
             if isinstance(obj, np.integer):
@@ -467,6 +468,94 @@ class RayPPOTrainer:
                 return [_json_safe(v) for v in obj]
             return obj
 
+        def _pretty_json_text(text):
+            if not isinstance(text, str):
+                return text
+            try:
+                value = json.loads(text.strip())
+            except json.JSONDecodeError:
+                return text.strip()
+            return json.dumps(value, ensure_ascii=False, indent=2)
+
+        def _format_message_content(content):
+            if not isinstance(content, str):
+                return content
+
+            def _format_tool_call(match):
+                return f"<tool_call>\n{_pretty_json_text(match.group(1))}\n</tool_call>"
+
+            formatted = re.sub(r"<tool_call>\s*(.*?)\s*</tool_call>", _format_tool_call, content, flags=re.DOTALL)
+            formatted = re.sub(r"</reason>\s*(?=<tool_call>)", "</reason>\n\n", formatted)
+            formatted = re.sub(r"</reason>\s*(?=<end>)", "</reason>\n\n", formatted)
+            return formatted.strip()
+
+        def _extract_raw_block(content, start_tag, end_tag):
+            pattern = rf"{re.escape(start_tag)}\s*(.*?)\s*{re.escape(end_tag)}"
+            match = re.search(pattern, content, re.DOTALL)
+            if not match:
+                return None
+            return f"{start_tag}\n{match.group(1).strip()}\n{end_tag}"
+
+        def _parse_assistant_message(message):
+            formatted_message = {}
+            for key in ("role", "turn", "stage", "axis1", "axis2"):
+                if key in message:
+                    formatted_message[key] = message[key]
+
+            content = message.get("content", "")
+            if not isinstance(content, str):
+                formatted_message["content"] = content
+                return formatted_message
+
+            reason_block = _extract_raw_block(content, "<reason>", "</reason>")
+            if reason_block:
+                formatted_message["reason"] = reason_block
+
+            tool_block = _extract_raw_block(content, "<tool_call>", "</tool_call>")
+            if tool_block:
+                formatted_message["tool"] = tool_block
+            elif re.search(r"<end>\s*$", content.strip()):
+                formatted_message["tool"] = "<end>"
+            elif "<answer>" in content:
+                formatted_message["answer"] = content.strip()
+            elif "reason" not in formatted_message:
+                formatted_message["content"] = _format_message_content(content)
+
+            tools = message.get("tools")
+            if isinstance(tools, list):
+                observations = [
+                    tool.get("content", "")
+                    for tool in tools
+                    if isinstance(tool, dict) and isinstance(tool.get("content", ""), str) and tool.get("content", "")
+                ]
+                if len(observations) == 1:
+                    formatted_message["observation"] = observations[0]
+                elif len(observations) > 1:
+                    formatted_message["observations"] = observations
+
+            return formatted_message
+
+        def _format_messages(messages):
+            if not isinstance(messages, list):
+                return messages
+
+            formatted_messages = []
+            for message in messages:
+                if not isinstance(message, dict):
+                    formatted_messages.append(message)
+                    continue
+
+                if message.get("role") == "assistant":
+                    formatted_message = _parse_assistant_message(message)
+                else:
+                    formatted_message = dict(message)
+                    if isinstance(formatted_message.get("content"), str):
+                        formatted_message["content"] = _format_message_content(formatted_message["content"])
+
+                formatted_messages.append(formatted_message)
+
+            return formatted_messages
+
         pretty_log = os.getenv("VERL_PRETTY_ROLLOUT_LOG", "0") == "1"
 
         os.makedirs(dump_path, exist_ok=True)
@@ -474,12 +563,12 @@ class RayPPOTrainer:
 
         n = len(inputs)
         base_data = {
-            "input": inputs,
-            "output": outputs,
             "gts": gts,
             "score": scores,
             "step": [self.global_steps] * n,
         }
+        if include_output:
+            base_data["output"] = outputs
 
         for k, v in reward_extra_infos_dict.items():
             if len(v) == n:
@@ -488,6 +577,10 @@ class RayPPOTrainer:
         lines = []
         for i in range(n):
             entry = {k: _json_safe(v[i]) for k, v in base_data.items()}
+            messages = entry.get("messages")
+            entry.pop("axis_text", None)
+            if messages is not None:
+                entry["messages"] = _format_messages(messages)
             if pretty_log:
                 lines.append(json.dumps(entry, ensure_ascii=False, indent=2))
             else:
@@ -518,6 +611,9 @@ class RayPPOTrainer:
             sample_gts = [item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in batch]
 
             reward_extra_infos_to_dump = reward_extra_infos_dict.copy()
+            for key in ("messages", "axis1", "axis2"):
+                if key in batch.non_tensor_batch:
+                    reward_extra_infos_to_dump[key] = batch.non_tensor_batch[key]
             if "request_id" in batch.non_tensor_batch:
                 reward_extra_infos_dict.setdefault(
                     "request_id",
@@ -531,6 +627,7 @@ class RayPPOTrainer:
                 scores=scores,
                 reward_extra_infos_dict=reward_extra_infos_to_dump,
                 dump_path=rollout_data_dir,
+                include_output=False,
             )
 
     def _maybe_log_val_generations(self, inputs, outputs, scores):
@@ -1621,12 +1718,15 @@ class RayPPOTrainer:
 
                         if reward_extra_infos_dict:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
-                            # Log reward sub-metrics (e.g., score/judge_score/format_score/ndcg) if present
+                            # Log reward sub-metrics (e.g., score/format_score/ndcg/memory_reward) if present
                             for _key in (
                                 "score",
+                                "accuracy",
                                 "judge_score",
+                                "em_reward",
                                 "format_score",
                                 "ndcg",
+                                "memory_reward",
                                 "judge_weight",
                                 "ndcg_weight",
                             ):

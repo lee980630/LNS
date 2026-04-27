@@ -1,0 +1,2 @@
+Storage: Store multiple items across pages and sections
+Termination: Terminate immediately once every slot within the target_groups is successfully filled. Do not stop if any slot remains empty.

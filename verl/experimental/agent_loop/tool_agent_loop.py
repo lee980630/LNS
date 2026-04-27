@@ -39,6 +39,12 @@ from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParser
 from verl.experimental.agent_loop.utils import build_gpt_oss_tool_response_text
 from verl.interactions.base import BaseInteraction
 from verl.interactions.utils.interaction_registry import initialize_interactions_from_config
+from verl.tools.LNS.prompt_builder import (
+    AXIS_CLASSIFIER_TOOL_SCHEMAS,
+    build_axis_classifier_messages,
+    build_lns_messages,
+    parse_axis_response,
+)
 from verl.tools.schemas import ToolResponse
 from verl.tools.utils.tool_registry import initialize_tools_from_config
 from verl.utils.profiler import simple_timer
@@ -48,9 +54,11 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 try:
+    import httpx
     from openai import AsyncOpenAI
     _HAS_OPENAI_ASYNC = True
 except Exception:
+    httpx = None
     AsyncOpenAI = None
     _HAS_OPENAI_ASYNC = False
 
@@ -174,6 +182,7 @@ class AgentData:
         sample_id: Optional[str] = None,
         reference_page: Optional[list] = None,
         agent_index: Optional[int] = None,
+        question: Optional[str] = None,
     ):
         self.messages = messages
         self.image_data = image_data
@@ -186,6 +195,7 @@ class AgentData:
         self.sample_id = sample_id  # Original dataset id (e.g., "train_14") for search server
         self.reference_page = reference_page or []  # Ground truth reference pages
         self.agent_index = agent_index  # Agent index for GRPO (1, 2, ...)
+        self.question = question
 
         # State variables
         self.prompt_ids: list[int] = []
@@ -201,8 +211,18 @@ class AgentData:
         # Temporary state for tool calls
         self.tool_calls: list[FunctionCall] = []
 
-        # Extra fields for dynamic addition, e.g., tool session data
-        self.extra_fields: dict[str, Any] = {"image_paths": []}
+        # Extra fields must keep a stable key set across rollouts for DataProto.concat.
+        self.extra_fields: dict[str, Any] = {
+            "image_paths": [],
+            "messages": [],
+            "axis1": "",
+            "axis2": "",
+            "axis_text": "",
+            "memory_state": None,
+            "latest_source": None,
+            "crop_sources": [],
+            "frozen_generator_image_paths": [],
+        }
 
 
 @register("tool_agent")
@@ -251,6 +271,7 @@ class ToolAgentLoop(AgentLoopBase):
             )
 
         self.phase = getattr(config.actor_rollout_ref.rollout.multi_turn, "phase", "phase1")
+        self.frozen_generator_backend = os.getenv("FROZEN_GENERATOR_BACKEND", "external").strip().lower()
         self.frozen_model = os.getenv("FROZEN_MODEL_NAME", "gpt-5-mini-2025-08-07")
         self.frozen_api_key = os.getenv("FROZEN_API_KEY") or os.getenv("OPENAI_API_KEY")
         self.frozen_base_url = (
@@ -260,10 +281,14 @@ class ToolAgentLoop(AgentLoopBase):
         )
         self.frozen_max_tokens = int(os.getenv("FROZEN_MAX_TOKENS", "1024"))
         self.frozen_reasoning_effort = os.getenv("FROZEN_REASONING_EFFORT", "minimal")
+        self.local_frozen_base_url = "http://100.84.210.95:8000/v1"
+        self.local_frozen_model = "qwen3-vl-32b-fp8-dp2"
+        self._frozen_gen_semaphore = asyncio.Semaphore(128)
         self.frozen_sys_prompt = (
             "You are a visual QA generator. "
             "Use only the provided images and the user question. "
-            "Return ONLY the final answer text without extra explanations. "
+            "Return ONLY a concise short answer, preferably a single word or short phrase. "
+            "Do not include explanations, reasoning, or full sentences unless absolutely necessary. "
         )
 
     def _set_termination_reason(self, agent_data: AgentData, reason: str) -> None:
@@ -291,6 +316,34 @@ class ToolAgentLoop(AgentLoopBase):
             return "\n".join([part for part in parts if part]).strip()
         return str(content) if content is not None else ""
 
+    def _axis_sampling_params(self, sampling_params: dict[str, Any]) -> dict[str, Any]:
+        params = dict(sampling_params)
+        params["temperature"] = 0.0
+        params["top_p"] = 1.0
+        params["logprobs"] = False
+        params["max_new_tokens"] = int(os.getenv("LNS_AXIS_MAX_NEW_TOKENS", "128"))
+        return params
+
+    async def _classify_question_axes(
+        self, question: str, sampling_params: dict[str, Any]
+    ) -> tuple[str, str, str]:
+        axis_messages = build_axis_classifier_messages(question)
+        prompt_ids = await self.apply_chat_template(
+            axis_messages, tools=AXIS_CLASSIFIER_TOOL_SCHEMAS, images=None, videos=None
+        )
+        output = await self.server_manager.generate(
+            request_id=uuid4().hex,
+            prompt_ids=prompt_ids,
+            sampling_params=self._axis_sampling_params(sampling_params),
+            image_data=None,
+            video_data=None,
+        )
+        axis_text = await self.loop.run_in_executor(
+            None, lambda: self.tokenizer.decode(output.token_ids, skip_special_tokens=True)
+        )
+        axis1, axis2 = parse_axis_response(axis_text)
+        return axis1, axis2, axis_text
+
     def _image_to_base64_url(self, image: Image.Image) -> Optional[str]:
         try:
             if image.mode not in ("RGB", "RGBA"):
@@ -302,6 +355,60 @@ class ToolAgentLoop(AgentLoopBase):
         except Exception as e:
             logger.warning(f"Failed to encode image for frozen generator: {e}")
             return None
+
+    def _memory_source_entries(self, agent_data: AgentData) -> list[Any]:
+        memory_state = agent_data.extra_fields.get("memory_state") if agent_data.extra_fields else None
+        if not isinstance(memory_state, dict):
+            return []
+
+        source = memory_state.get("source")
+        if isinstance(source, list):
+            return source
+        if isinstance(source, dict):
+            return [source]
+        if source:
+            return [source]
+        return []
+
+    def _memory_source_image_paths(self, agent_data: AgentData) -> list[str]:
+        paths = []
+        seen = set()
+
+        def add_path(path: Any) -> None:
+            if not path:
+                return
+            path_str = os.path.abspath(str(path))
+            if path_str in seen or not os.path.exists(path_str):
+                return
+            seen.add(path_str)
+            paths.append(path_str)
+
+        for source in self._memory_source_entries(agent_data):
+            if isinstance(source, dict):
+                crop_path = source.get("crop_path")
+                original_path = source.get("original_path")
+                if crop_path:
+                    add_path(crop_path)
+                    add_path(original_path)
+                elif original_path:
+                    add_path(original_path)
+                else:
+                    add_path(source.get("source"))
+            else:
+                add_path(source)
+
+        return paths
+
+    def _load_memory_source_images(self, agent_data: AgentData) -> list[Image.Image]:
+        image_paths = self._memory_source_image_paths(agent_data)
+        images = []
+        for image_path in image_paths:
+            try:
+                images.append(Image.open(image_path).convert("RGB"))
+            except Exception as e:
+                logger.warning(f"Failed to load memory source image for frozen generator: {image_path}, {e}")
+        agent_data.extra_fields["frozen_generator_image_paths"] = image_paths
+        return images
 
     async def _maybe_close_openai_client(self, client: object) -> None:
         try:
@@ -315,6 +422,11 @@ class ToolAgentLoop(AgentLoopBase):
             return
 
     async def _call_frozen_generator(self, question: str, images: list[Image.Image]) -> str:
+        if self.frozen_generator_backend == "local":
+            return await self._call_local_frozen_generator(question, images)
+        return await self._call_external_frozen_generator(question, images)
+
+    async def _call_external_frozen_generator(self, question: str, images: list[Image.Image]) -> str:
         if not _HAS_OPENAI_ASYNC:
             logger.warning("OpenAI Async SDK not available; skipping frozen generator call.")
             return ""
@@ -331,6 +443,7 @@ class ToolAgentLoop(AgentLoopBase):
             client_kwargs["base_url"] = self.frozen_base_url
 
         client = AsyncOpenAI(**client_kwargs)
+        max_retries = 3
         try:
             qtext = (question or "").strip() or "."
             user_content = []
@@ -346,14 +459,26 @@ class ToolAgentLoop(AgentLoopBase):
             user_content.append({"type": "input_text", "text": f"Question: {qtext}"})
             input_items = [{"role": "user", "content": user_content}]
 
-            response = await client.responses.create(
-                model=self.frozen_model,
-                instructions=self.frozen_sys_prompt,
-                input=input_items,
-                reasoning={"effort": self.frozen_reasoning_effort},
-                max_output_tokens=self.frozen_max_tokens,
-                store=False,
-            )
+            async with self._frozen_gen_semaphore:
+                for attempt in range(max_retries):
+                    try:
+                        response = await client.responses.create(
+                            model=self.frozen_model,
+                            instructions=self.frozen_sys_prompt,
+                            input=input_items,
+                            reasoning={"effort": self.frozen_reasoning_effort},
+                            max_output_tokens=self.frozen_max_tokens,
+                            store=False,
+                        )
+                        break
+                    except Exception as e:
+                        if attempt < max_retries - 1:
+                            wait = 0.5 * (attempt + 1)
+                            logger.warning(f"Frozen generator call failed (attempt {attempt + 1}/{max_retries}): {e}, retrying in {wait}s")
+                            await asyncio.sleep(wait)
+                        else:
+                            logger.warning(f"Frozen generator call failed: {e}")
+                            return ""
 
             answer = getattr(response, "output_text", None)
             if not answer and getattr(response, "output", None):
@@ -370,6 +495,71 @@ class ToolAgentLoop(AgentLoopBase):
             return (answer or "").strip()
         except Exception as e:
             logger.warning(f"Frozen generator call failed: {e}")
+            return ""
+        finally:
+            await self._maybe_close_openai_client(client)
+
+    async def _call_local_frozen_generator(self, question: str, images: list[Image.Image]) -> str:
+        if not _HAS_OPENAI_ASYNC:
+            logger.warning("OpenAI Async SDK not available; skipping local frozen generator call.")
+            return ""
+
+        socks5_proxy = os.getenv("FROZEN_SOCKS5_PROXY")
+        http_client = httpx.AsyncClient(proxy=socks5_proxy) if socks5_proxy else None
+        client = AsyncOpenAI(
+            api_key="EMPTY",
+            base_url=self.local_frozen_base_url,
+            timeout=60.0,
+            max_retries=0,
+            http_client=http_client,
+        )
+        max_retries = 3
+        try:
+            qtext = (question or "").strip() or "."
+            user_content = [{"type": "text", "text": f"Question: {qtext}"}]
+
+            for img in (images or [])[:4]:
+                if img is None:
+                    continue
+                base64_url = self._image_to_base64_url(img)
+                if base64_url:
+                    user_content.append({"type": "image_url", "image_url": {"url": base64_url}})
+
+            async with self._frozen_gen_semaphore:
+                for attempt in range(max_retries):
+                    try:
+                        response = await client.chat.completions.create(
+                            model=self.local_frozen_model,
+                            messages=[{"role": "user", "content": user_content}],
+                            max_tokens=1024,
+                            temperature=0.2,
+                        )
+                        break
+                    except Exception as e:
+                        if attempt < max_retries - 1:
+                            wait = 0.5 * (attempt + 1)
+                            logger.warning(f"Local frozen generator call failed (attempt {attempt + 1}/{max_retries}): {e}, retrying in {wait}s")
+                            await asyncio.sleep(wait)
+                        else:
+                            logger.warning(f"Local frozen generator call failed: {e}")
+                            return ""
+
+            choices = getattr(response, "choices", None) or []
+            if not choices:
+                return ""
+            message = getattr(choices[0], "message", None)
+            content = getattr(message, "content", "") if message is not None else ""
+            if isinstance(content, list):
+                parts = []
+                for item in content:
+                    if isinstance(item, dict):
+                        parts.append(str(item.get("text", "")))
+                    elif hasattr(item, "text"):
+                        parts.append(str(getattr(item, "text", "")))
+                content = "\n".join([part for part in parts if part])
+            return (content or "").strip()
+        except Exception as e:
+            logger.warning(f"Local frozen generator call failed: {e}")
             return ""
         finally:
             await self._maybe_close_openai_client(client)
@@ -400,7 +590,32 @@ class ToolAgentLoop(AgentLoopBase):
 
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
-        messages = list(kwargs["raw_prompt"])
+        extra_info = kwargs.get("extra_info") or {}
+        question = extra_info.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("extra_info['question'] is required for LNS prompt building")
+
+        question = question.strip()
+        axis1, axis2, axis_text = await self._classify_question_axes(question, sampling_params)
+        messages = build_lns_messages(
+            question=question,
+            axis1=axis1,
+            axis2=axis2,
+            memory_state=extra_info.get("memory_state"),
+        )
+        rollout_messages = [
+            {
+                "role": "assistant",
+                "turn": 0,
+                "stage": "axis_classification",
+                "content": axis_text,
+                "axis1": axis1,
+                "axis2": axis2,
+            },
+        ]
+        rollout_messages.extend(
+            {"role": message.get("role"), "content": message.get("content")} for message in messages
+        )
 
         # extract images and videos from messages
         multi_modal_data = await self.process_vision_info(messages)
@@ -446,7 +661,12 @@ class ToolAgentLoop(AgentLoopBase):
             sample_id=sample_id,
             reference_page=reference_page,
             agent_index=agent_index,
+            question=question,
         )
+        agent_data.extra_fields["messages"] = rollout_messages
+        agent_data.extra_fields["axis1"] = axis1
+        agent_data.extra_fields["axis2"] = axis2
+        agent_data.extra_fields["axis_text"] = axis_text
 
         # State machine loop
         state = AgentState.PENDING
@@ -557,6 +777,18 @@ class ToolAgentLoop(AgentLoopBase):
         if output.routed_experts is not None:
             agent_data.routed_experts = output.routed_experts
 
+        assistant_message = await self.loop.run_in_executor(
+            None, lambda: self.tokenizer.decode(agent_data.response_ids, skip_special_tokens=True)
+        )
+        agent_data.extra_fields.setdefault("messages", []).append(
+            {
+                "role": "assistant",
+                "turn": agent_data.assistant_turns,
+                "content": assistant_message,
+                "tools": [],
+            }
+        )
+
         # Extract tool calls
         _, agent_data.tool_calls = await self.tool_parser.extract_tool_calls(agent_data.response_ids)
         if agent_data.tool_calls:
@@ -564,9 +796,6 @@ class ToolAgentLoop(AgentLoopBase):
 
         # Handle interaction if needed
         if self.interaction_config_file:
-            assistant_message = await self.loop.run_in_executor(
-                None, lambda: self.tokenizer.decode(agent_data.response_ids, skip_special_tokens=True)
-            )
             add_messages.append({"role": "assistant", "content": assistant_message})
             agent_data.messages.extend(add_messages)
 
@@ -604,17 +833,23 @@ class ToolAgentLoop(AgentLoopBase):
         for tool_call in agent_data.tool_calls[: self.max_parallel_calls]:
 
             # 1. 종료 신호 처리 (generation_phase1.py의 'dones.append(1)' 로직 이식)
-            if tool_call.name == "search_complete":
-                # search_complete가 나오면 즉시 종료 상태로 전이
-                logger.info(f"Terminating sequence due to <search_complete>")
+            if tool_call.name == "end":
+                # <end>가 나오면 즉시 종료 상태로 전이
+                logger.info("Terminating sequence due to <end>")
                 if self.phase == "phase2":
-                    question = self._extract_initial_query(agent_data.messages)
-                    images = agent_data.image_data or []
-                    if not isinstance(images, list):
-                        images = [images]
+                    question = agent_data.question or ""
+                    images = self._load_memory_source_images(agent_data)
                     answer_text = await self._call_frozen_generator(question, images)
                     answer_message = {"role": "assistant", "content": f"<answer>{answer_text}</answer>"}
                     agent_data.messages.append(answer_message)
+                    agent_data.extra_fields.setdefault("messages", []).append(
+                        {
+                            "role": "assistant",
+                            "turn": agent_data.assistant_turns + 1,
+                            "content": answer_message["content"],
+                            "tools": [],
+                        }
+                    )
 
                     response_ids = await self._encode_messages_without_generation([answer_message])
                     if len(agent_data.response_mask) + len(response_ids) >= self.response_length:
@@ -641,7 +876,7 @@ class ToolAgentLoop(AgentLoopBase):
             responses = await asyncio.gather(*tasks)
 
         # Process tool responses and update multi_modal_data
-        for tool_response in responses:
+        for idx, tool_response in enumerate(responses):
             # Filter valid images first (before adding markers)
             valid_images = []
             if tool_response.image:
@@ -672,6 +907,14 @@ class ToolAgentLoop(AgentLoopBase):
 
             add_messages.append(message)
             new_images_this_turn.extend(valid_images)
+            rollout_messages = agent_data.extra_fields.setdefault("messages", [])
+            if rollout_messages and rollout_messages[-1].get("role") == "assistant":
+                rollout_messages[-1].setdefault("tools", []).append(
+                    {
+                        "name": tool_call_names[idx] if idx < len(tool_call_names) else "",
+                        "content": tool_response.text or "",
+                    }
+                )
 
             # Handle video data
             if tool_response.video:

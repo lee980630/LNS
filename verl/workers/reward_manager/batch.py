@@ -62,10 +62,30 @@ class BatchRewardManager(AbstractRewardManager):
         ground_truths = [item.non_tensor_batch["reward_model"].get("ground_truth", None) for item in data]
         data_sources = data.non_tensor_batch[self.reward_fn_key]
         rollout_reward_scores = data.non_tensor_batch.get("reward_scores", [{} for _ in range(len(data))])
-        extras = data.non_tensor_batch.get("extra_info", [{} for _ in range(len(data))])
+        extras_raw = data.non_tensor_batch.get("extra_info", [{} for _ in range(len(data))])
+        tool_extra_fields = data.non_tensor_batch.get("tool_extra_fields", [None for _ in range(len(data))])
 
+        extras = []
         for i in range(len(data)):
-            extras[i]["rollout_reward_scores"] = rollout_reward_scores[i]
+            extra = dict(extras_raw[i] or {})
+            if isinstance(tool_extra_fields, dict):
+                tool_extra = tool_extra_fields
+            else:
+                try:
+                    tool_extra = tool_extra_fields[i]
+                except (IndexError, TypeError):
+                    tool_extra = None
+            if isinstance(tool_extra, dict):
+                extra.update(tool_extra)
+            for key in ("axis1", "axis2", "axis_text"):
+                if key in data.non_tensor_batch and key not in extra:
+                    values = data.non_tensor_batch[key]
+                    try:
+                        extra[key] = values[i]
+                    except (IndexError, TypeError):
+                        extra[key] = values
+            extra["rollout_reward_scores"] = rollout_reward_scores[i]
+            extras.append(extra)
 
         scores = self.compute_score(
             data_sources=data_sources,

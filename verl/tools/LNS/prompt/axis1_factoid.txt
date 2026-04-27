@@ -1,0 +1,3 @@
+Objective: Search for specific fact, such as a name, date, location, or email.
+
+Approach: Scan for headings or metadata fields where short factual details appear near related keywords.

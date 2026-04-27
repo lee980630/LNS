@@ -19,8 +19,8 @@ fi
 export PYTHONNOUSERSITE=1
 export VERL_PRETTY_ROLLOUT_LOG=1
 
-n_gpus=4
-export CUDA_VISIBLE_DEVICES=4,5,6,7
+n_gpus=2
+export CUDA_VISIBLE_DEVICES=0,1
 
 # Ray 임시 디렉토리 설정 (AF_UNIX 경로 길이 제한 107바이트 대응)
 mkdir -p /tmp/ray_$USER
@@ -32,6 +32,8 @@ export WANDB_API_KEY=$WANDB_API_KEY
 export WANDB_PROJECT='DDAI_revised'
 
 export SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK=True
+sglang_attention_backend="${SGLANG_ATTENTION_BACKEND:-triton}"
+sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 
 #phsae 설정
 experiment_name='gspo_phase1_revised'
@@ -49,17 +51,17 @@ train_batch_size=16
 ppo_mini_batch_size=4
 ppo_micro_batch_size_per_gpu=1
 log_prob_micro_batch_size_per_gpu=1
-n_agent=2
+n_agent=1
 
 # 기타 설정
 tensor_model_parallel_size=1
-max_turns=3
+max_turns=10
 
 # Retriever 설정
 search_url="http://163.239.28.21:5002/search"
 
 # 이미지 경로 설정 (프로젝트 루트 기준 상대 경로)
-local_image_root="./corpus/img"
+local_image_root="./data/img"
 
 #Total max response length
 single_turn_max_response_length=2048
@@ -76,15 +78,15 @@ mkdir -p ./logs
 export RAY_memory_usage_threshold=0.995
 
 # =============================================================================
-# 5. 훈련 실행 (Phase 1: gate reward = 0.1*format + 0.9*ndcg)
+# 5. 훈련 실행 (Phase 1: NDCG + memory source F1, no format gate)
 # =============================================================================
 echo "=========================================="
-echo "GSPO Phase 1 Training - Format + NDCG (Gate)"
+echo "GSPO Phase 1 Training - NDCG + Memory (No format gate)"
 echo "=========================================="
 echo "모델: $model_path"
 echo "배치 크기: $train_batch_size × $n_agent = $((train_batch_size * n_agent))"
 echo "----------------------------------------"
-echo "Reward: if format pass -> 0.1 + 0.9*NDCG else 0"
+echo "Reward: 0.1*Format + 0.6*NDCG + 0.3*MemoryF1"
 echo "Generation: phase1 (no frozen generator)"
 echo "Unified log: $UNIFIED_LOG_PATH"
 echo "=========================================="
@@ -96,8 +98,8 @@ CONFIG_PATH="$PROJECT_DIR/LNS/config"
 RUN_TS=$(date +%m%d_%H%M)
 
 
-TRAIN_DATA="$HOME/data/rag/slidevqa_train_6667.parquet"
-VAL_DATA="$HOME/data/rag/overall_test_crop.parquet"
+TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/slidevqa_train_6667.parquet}"
+VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/overall_test_crop.parquet}"
 
 #TOOL_CONFIG="$CONFIG_PATH/tool_config/search_tool_config.yaml"
 #actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG" \
@@ -120,7 +122,7 @@ python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_batch_size=$train_batch_size \
     data.val_batch_size=32 \
-    data.max_prompt_length=1024 \
+    data.max_prompt_length=4096 \
     data.max_response_length=$total_max_response_length \
     data.filter_overlong_prompts=True \
     data.truncation='error' \
@@ -165,6 +167,8 @@ python3 -m verl.trainer.main_ppo \
     data.image_key=images \
     actor_rollout_ref.model.trust_remote_code=True \
     actor_rollout_ref.rollout.max_model_len=16384 \
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=$sglang_attention_backend \
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.mm_attention_backend=$sglang_mm_attention_backend \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_mm_preprocessor_cache=True \
     actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
     retriever.url=$search_url \

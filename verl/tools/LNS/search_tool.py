@@ -182,7 +182,7 @@ class SearchTool(BaseTool):
         # 프로젝트 루트 경로 계산 (search_tool.py 기준으로 상위 4단계)
         self.project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         # 이미지 파일의 로컬 루트 경로 (config에서 상대 경로로 설정 가능)
-        local_image_root = config.get("local_image_root", "./corpus/img")
+        local_image_root = config.get("local_image_root", "./data/img")
         # 상대 경로면 프로젝트 루트 기준으로 절대 경로로 변환
         if local_image_root.startswith("./"):
             self.local_image_root = os.path.join(self.project_root, local_image_root[2:])
@@ -218,7 +218,7 @@ class SearchTool(BaseTool):
 
     def _resolve_local_image_path(self, image_path: str) -> str:
         clean_path = image_path.lstrip("./")
-        for marker in ("corpus/img/", "img/"):
+        for marker in ("data/img/", "corpus/img/", "corpus/image/", "img/", "image/"):
             if marker in clean_path:
                 relative_part = clean_path.split(marker, 1)[1]
                 return os.path.join(self.local_image_root, relative_part)
@@ -246,9 +246,25 @@ class SearchTool(BaseTool):
         # sample_id에서 숫자만 추출 (예: "train_14" -> "14")
         numeric_id = sample_id.split("_")[-1] if sample_id else None
 
-        try:
-            search_result = await self._get_dispatcher().search(query=query, numeric_id=numeric_id)
+        max_retries = 3
+        search_result = None
+        for attempt in range(max_retries):
+            try:
+                search_result = await self._get_dispatcher().search(query=query, numeric_id=numeric_id)
+                break
+            except asyncio.TimeoutError:
+                if attempt < max_retries - 1:
+                    wait = 0.5 * (attempt + 1)
+                    logger.warning(f"Search API Timeout (attempt {attempt + 1}/{max_retries}) for query: {query}, retrying in {wait}s")
+                    await asyncio.sleep(wait)
+                else:
+                    logger.warning(f"Search API Timeout for query: {query}")
+                    return ToolResponse(text="Error: Search request timed out.")
+            except Exception as e:
+                logger.error(f"Search Tool Exception: {e}", exc_info=True)
+                return ToolResponse(text=f"Error: An unexpected error occurred. {str(e)}")
 
+        try:
             text_content = "No search results found."
             images_found = []
             image_paths_found = []
@@ -257,10 +273,8 @@ class SearchTool(BaseTool):
                 text_content = self._format_results(search_result)
 
                 if isinstance(search_result, dict) and 'results' in search_result:
-                    # 기존에 로드된 이미지 경로들 수집 (중복 체크용)
                     existing_image_paths = set()
                     if agent_data:
-                        # agent_data.extra_fields에 저장된 이미지 경로들
                         existing_paths = agent_data.extra_fields.get('image_paths', [])
                         existing_image_paths = set(existing_paths)
 
@@ -269,22 +283,19 @@ class SearchTool(BaseTool):
                         if image_path:
                             final_path = self._resolve_local_image_path(image_path)
 
-                            # (3) 중복 체크: 이미 로드된 이미지는 건너뜀
                             if final_path in existing_image_paths:
                                 logger.debug(f"Skipping duplicate image: {final_path}")
                                 continue
 
-                            # (4) 파일 존재 확인 및 로딩 - 첫 번째 유효 이미지만 선택
                             if os.path.exists(final_path):
                                 try:
                                     img_obj = Image.open(final_path).convert("RGB")
                                     images_found.append(img_obj)
                                     image_paths_found.append(final_path)
-                                    break  # 첫 번째 유효 이미지를 찾으면 즉시 종료
+                                    break
                                 except Exception as e:
                                     logger.warning(f"Failed to load image {final_path}: {e}")
 
-            # agent_data.extra_fields에 이미지 경로 정보 저장
             if agent_data and image_paths_found:
                 if 'image_paths' not in agent_data.extra_fields:
                     agent_data.extra_fields['image_paths'] = []
@@ -292,16 +303,12 @@ class SearchTool(BaseTool):
 
             return ToolResponse(
                 text=text_content,
-                image=images_found  # 빈 리스트라도 그대로 반환
+                image=images_found
             )
 
-        except asyncio.TimeoutError:
-            logger.warning(f"Search API Timeout for query: {query}")
-            return ToolResponse(text="Error: Search request timed out.") # 1개 값 반환
-            
         except Exception as e:
             logger.error(f"Search Tool Exception: {e}", exc_info=True)
-            return ToolResponse(text=f"Error: An unexpected error occurred. {str(e)}") # 1개 값 반환
+            return ToolResponse(text=f"Error: An unexpected error occurred. {str(e)}")
 
     def _format_results(self, result_data: Any) -> str:
         """Format search results for model consumption."""
@@ -309,7 +316,7 @@ class SearchTool(BaseTool):
             result_list = result_data['results']
             snippets = []
             for idx, item in enumerate(result_list[:self.k]):
-                # Extract image filename from path (e.g., "./corpus/img/14_18.jpg" -> "14_18.jpg")
+                # Extract image filename from path (e.g., "./data/img/14_18.jpg" -> "14_18.jpg")
                 image_file = item.get("image_file", "")
                 if image_file:
                     image_name = os.path.basename(image_file)

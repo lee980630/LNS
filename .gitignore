@@ -7,7 +7,7 @@
 *.h5
 **/checkpoints/
 **/outputs/
-
+**/명령어.txt
 # === 2. Data & Logs (Project Specific) ===
 /data/
 /agent_crops/
@@ -74,3 +74,16 @@ dist/
 .nv/                # NVIDIA 캐시 폴더
 .triton/            # Triton 컴파일 캐시 (기존에 있었으나 재확인)
 .ssh/
+
+# === 9. Added for Safety & Server Environment ===
+.nfs* # NFS temporary files
+lightning_logs/     # PyTorch Lightning logs
+*.onnx              # Exported model files
+*.pem               # Security certificates
+*.key               # Private keys
+core                # System core dumps
+
+# === 10. Additional Python/Tool Caches ===
+.cache/torch/       # PyTorch model hub cache
+.cache/huggingface/ # Huggingface datasets/models cache
+pip-log.txt         # Pip install logs

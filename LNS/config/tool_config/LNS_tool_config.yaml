@@ -9,11 +9,11 @@ tools:
       retrieval_service_url: http://163.239.28.21:5002/search
       num_workers: 10
       timeout: 30
-      local_image_root: ./corpus/img
+      local_image_root: ./data/img
       micro_batch:
         enabled: true
-        max_batch_size: 4
-        batch_timeout_ms: 5
+        max_batch_size: 32
+        batch_timeout_ms: 200
     tool_schema:
       type: function
       function:
@@ -46,3 +46,20 @@ tools:
               items: {type: number}
               description: "[left, top, right, bottom] coordinates."
           required: [bbox]
+
+  - name: write
+    class_name: verl.tools.LNS.memory_tool.MemoryTool
+    config:
+      type: native
+    tool_schema:
+      type: function
+      function:
+        name: write
+        description: Initialize or update the episode-local planning state for unresolved targets and resolved evidence.
+        parameters:
+          type: object
+          properties:
+            query:
+              type: string
+              description: The original question.
+          required: [query]

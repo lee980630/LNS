@@ -1,17 +1,22 @@
 FROM lns-verl:latest
 
-ARG USERNAME=hectorkorea
-ARG UID=1012
-ARG GID=1002
+ARG USERNAME=DDAI_lsm
+ARG UID=2894
+ARG GID=1999
+ARG APP_DIR=/workspace/LNS
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nvtop \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g "${GID}" "${USERNAME}" \
     && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash "${USERNAME}" \
-    && mkdir -p "/home/${USERNAME}/.cache" "/home/${USERNAME}/.local/bin" /workspace \
+    && mkdir -p "/home/${USERNAME}/.cache" "/home/${USERNAME}/.local/bin" "${APP_DIR}" \
     && chown -R "${UID}:${GID}" "/home/${USERNAME}" /workspace
 
 ENV HOME=/home/${USERNAME}
 ENV USER=${USERNAME}
 ENV PATH=/home/${USERNAME}/.local/bin:${PATH}
 
-WORKDIR /workspace
+WORKDIR ${APP_DIR}
 USER ${UID}:${GID}

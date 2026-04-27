@@ -20,15 +20,13 @@ fi
 
 export PYTHONNOUSERSITE=1
 export VERL_PRETTY_ROLLOUT_LOG=1
-# =============================================================================
-# 보상함수 가중치
-# =============================================================================
-export JUDGE_WEIGHT="$judge_weight"
-export NDCG_WEIGHT="$ndcg_weight"
-# =============================================================================
 
-n_gpus=4
-export CUDA_VISIBLE_DEVICES=0,5,6,7
+export FROZEN_SOCKS5_PROXY=socks5://localhost:1055
+frozen_generator_backend="external"  # local or external
+export FROZEN_GENERATOR_BACKEND="$frozen_generator_backend"
+
+n_gpus=2
+export CUDA_VISIBLE_DEVICES=0,1
 
 # Ray 임시 디렉토리 설정 (AF_UNIX 경로 길이 제한 107바이트 대응)
 mkdir -p /tmp/ray_$USER
@@ -40,33 +38,35 @@ export WANDB_API_KEY=$WANDB_API_KEY
 export WANDB_PROJECT='DDAI_revised'
 
 export SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK=True
+sglang_attention_backend="${SGLANG_ATTENTION_BACKEND:-triton}"
+sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 
 #phsae 설정
 experiment_name='gspo_phase2_revised'
 project_name='gspo_phase2_revised'
 # 모델 경로 (필요 시 환경변수/override로 변경)
-model_path=Qwen/Qwen2.5-VL-7B-Instruct
+model_path="Qwen/Qwen3-VL-8B-Instruct"
 
 
 
 # 배치 크기 설정
 # - train_batch_size: 원본 프롬프트 수
 # - n_agent: 프롬프트당 생성할 응답 수
-train_batch_size=16
-ppo_mini_batch_size=4
-ppo_micro_batch_size_per_gpu=1
-log_prob_micro_batch_size_per_gpu=1
-n_agent=2
+train_batch_size=64
+ppo_mini_batch_size=16
+ppo_micro_batch_size_per_gpu=8
+log_prob_micro_batch_size_per_gpu=8
+n_agent=8
 
 # 기타 설정
 tensor_model_parallel_size=1
-max_turns=3
+max_turns=10
 
 # Retriever 설정
 search_url="http://163.239.28.21:5002/search"
 
 # 이미지 경로 설정 (프로젝트 루트 기준 상대 경로)
-local_image_root="./corpus/img"
+local_image_root="./data/img"
 
 #Total max response length
 single_turn_max_response_length=2048
@@ -89,16 +89,18 @@ mkdir -p ./logs
 export RAY_memory_usage_threshold=0.995
 
 # =============================================================================
-# 5. 훈련 실행 (Phase 1: gate reward = 0.1*format + 0.9*ndcg)
+# 5. 훈련 실행 (Phase 2: judge + NDCG + memory source F1, no format gate)
 # =============================================================================
 echo "=========================================="
-echo "GSPO Phase 2 Training - Judge + NDCG (No format gate)"
+echo "GSPO Phase 2 Training - Judge + NDCG + Memory (No format gate)"
 echo "=========================================="
 echo "모델: $model_path"
 echo "배치 크기: $train_batch_size × $n_agent = $((train_batch_size * n_agent))"
 echo "----------------------------------------"
-echo "Reward: ${JUDGE_WEIGHT}*JudgeScore + ${NDCG_WEIGHT}*NDCG (format_score logged only)"
+echo "Reward: 0.1*Format + 0.5*Accuracy + 0.2*NDCG + 0.2*MemoryF1"
+echo "Accuracy: 0.5*JudgeScore + 0.5*EM"
 echo "Generation: phase2 (frozen generator)"
+echo "Frozen generator backend: $FROZEN_GENERATOR_BACKEND"
 echo "Unified log: $UNIFIED_LOG_PATH"
 echo "=========================================="
 # ===========================================================================
@@ -109,8 +111,8 @@ CONFIG_PATH="$PROJECT_DIR/LNS/config"
 RUN_TS=$(date +%m%d_%H%M)
 
 
-TRAIN_DATA="$HOME/data/rag/slidevqa_train_6667.parquet"
-VAL_DATA="$HOME/data/rag/overall_test_crop.parquet"
+TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/slidevqa_train_6667.parquet}"
+VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/overall_test_crop.parquet}"
 
 async_reward_overrides=()
 if [ "${ASYNC_REWARD:-0}" -eq 1 ]; then
@@ -129,7 +131,7 @@ python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
     data.train_batch_size=$train_batch_size \
     data.val_batch_size=32 \
-    data.max_prompt_length=1024 \
+    data.max_prompt_length=4096 \
     data.max_response_length=$total_max_response_length \
     data.filter_overlong_prompts=True \
     data.truncation='error' \
@@ -175,6 +177,8 @@ python3 -m verl.trainer.main_ppo \
     data.image_key=images \
     actor_rollout_ref.model.trust_remote_code=True \
     actor_rollout_ref.rollout.max_model_len=16384 \
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=$sglang_attention_backend \
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.mm_attention_backend=$sglang_mm_attention_backend \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_mm_preprocessor_cache=True \
     actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
     retriever.url=$search_url \

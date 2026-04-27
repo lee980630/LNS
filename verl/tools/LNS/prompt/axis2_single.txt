@@ -1,0 +1,2 @@
+Storage: Extract the required information and fill the single memory slot 
+Termination: Terminate immediately once the source is confirmed.

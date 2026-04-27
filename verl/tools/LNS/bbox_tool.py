@@ -43,6 +43,8 @@ class ImageCropper(BaseTool):
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> ToolResponse:
         agent_data = kwargs.get('agent_data')
         bbox = parameters.get('bbox')
+        image_paths = []
+        raw_path = None
         
         # 1. 모델이 본 이미지(메모리)와 원본 이미지(디스크) 둘 다 확보 시도
         seen_image = None
@@ -99,13 +101,26 @@ class ImageCropper(BaseTool):
             safe_y2 = max(0, min(raw_y2, raw_h))
 
             if safe_x1 >= safe_x2 or safe_y1 >= safe_y2:
-                raise ValueError(f"Invalid crop dimensions after clamping: {[safe_x1, safe_y1, safe_x2, safe_y2]}")
+                reasons = []
+                if safe_x1 >= safe_x2:
+                    reasons.append(f"x1({safe_x1}) >= x2({safe_x2}): width is zero or negative")
+                if safe_y1 >= safe_y2:
+                    reasons.append(f"y1({safe_y1}) >= y2({safe_y2}): height is zero or negative")
+                return ToolResponse(
+                    text=(
+                        f"BBox crop failed: {', '.join(reasons)}. "
+                        f"The image size is {raw_w}x{raw_h}. "
+                        f"Please retry with valid coordinates where x1 < x2 and y1 < y2."
+                    ),
+                    image=[],
+                )
 
             # 4. 크롭 및 해상도 정규화
             cropped_img = raw_image.crop((safe_x1, safe_y1, safe_x2, safe_y2))
             processed_img = self._process_image_resolution(cropped_img)
             
             # (선택) 디버그 모드일 때만 파일로 저장하고 로그 남김
+            save_path = None
             if self.debug_mode:
                 # 원본 이미지 이름 추출 (예: "19_3.jpg" -> "19_3")
                 original_name = "unknown"
@@ -115,6 +130,14 @@ class ImageCropper(BaseTool):
                 save_path = os.path.join(self.crops_dir, save_filename)
                 processed_img.save(save_path)
                 logger.debug(f"Saved crop to {save_path} (from {bbox} -> {[safe_x1, safe_y1, safe_x2, safe_y2]})")
+            
+            if agent_data and hasattr(agent_data, 'extra_fields') and save_path:
+                source_record = {
+                    "crop_path": os.path.abspath(save_path),
+                    "original_path": os.path.abspath(raw_path) if raw_path else "",
+                }
+                agent_data.extra_fields.setdefault("crop_sources", []).append(source_record)
+                agent_data.extra_fields["latest_source"] = source_record
 
             return ToolResponse(
                 text=f"Cropped region {[safe_x1, safe_y1, safe_x2, safe_y2]}",

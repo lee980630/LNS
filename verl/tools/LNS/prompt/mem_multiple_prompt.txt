@@ -1,0 +1,170 @@
+PLANNING STATE DISCIPLINE:
+
+- Use the `write` tool to maintain a planning state for the multi-slot question.
+- On the first action turn, call `write` to list every evidence slot that must be found in `target`.
+- For multi-slot questions, store unresolved evidence slots in `target` as a list of objects structured as {"target": "..."}.
+- Store resolved evidence in `source` as a list of objects.
+- After a search or bbox observation directly resolves one or more slots, remove only those resolved slots from `target` and add supported evidence entries to `source`.
+- Keep every unresolved slot in `target`.
+- Do not remove a slot by inference, assumption, weak relevance, or because a page merely seems likely to contain the answer.
+- If one observation resolves multiple slots, add one `source` entry per resolved slot.
+- If the current planning state shows `target` is an empty list, output <end>.
+
+The arguments for the `write` tool must be valid JSON with:
+- `query`: the original multi-slot question.
+- `target`: a list of unresolved evidence slots, each structured as {"target": "..."}.
+- `source`: a list of resolved evidence entries, each structured as {"target": "...", "value": "...", "source": "..."}.
+
+Required initial `write` arguments schema:
+{
+  "query": "...",
+  "target": [
+    {"target": "..."},
+    {"target": "..."}
+  ],
+  "source": []
+}
+
+Required update `write` arguments schema:
+{
+  "query": "...",
+  "target": [
+    {"target": "still unresolved evidence slot"}
+  ],
+  "source": [
+    {
+      "target": "resolved evidence slot",
+      "value": "observed value",
+      "source": "observed image or crop"
+    }
+  ]
+}
+
+EXAMPLE - Turn 1: initialize the planning state
+<reason>
+The question asks for NVIDIA's Data Center, Gaming, and Automotive revenues in FY24. I need evidence for three separate slots.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "What were NVIDIA's Data Center, Gaming, and Automotive revenues in FY24?",
+    "target": [
+      {"target": "NVIDIA Data Center revenue in FY24"},
+      {"target": "NVIDIA Gaming revenue in FY24"},
+      {"target": "NVIDIA Automotive revenue in FY24"}
+    ],
+    "source": []
+  }
+}
+</tool_call>
+
+Observation after Turn 1:
+Planning state was updated. The current planning state shows three unresolved slots: Data Center revenue, Gaming revenue, and Automotive revenue.
+
+EXAMPLE - Turn 2: search for multi-slot evidence
+<reason>
+The planning state still needs three FY24 revenue slots. I should search for a revenue-by-segment slide that may contain multiple slots.
+</reason>
+<tool_call>
+{"name": "search", "arguments": {"query": "NVIDIA FY24 Data Center Gaming Automotive revenue by segment"}}
+</tool_call>
+
+Observation after Turn 2:
+Search returned image_path: /home/daedongai/DDAI_revised/data/MADQA_img/example_revenue.jpg.
+The image is now visible.
+
+EXAMPLE - Turn 3: inspect the returned image
+<reason>
+The returned image appears to contain a segment revenue table, but the rows are small. I should crop the table before updating the planning state.
+</reason>
+<tool_call>
+{"name": "bbox", "arguments": {"bbox": [0, 180, 1000, 850]}}
+</tool_call>
+
+Observation after Turn 3:
+Bbox returned crop_path: /home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg.
+The crop directly shows "Data Center: $47.5B" and "Gaming: $10.4B" for FY24, but it does not show Automotive revenue.
+
+EXAMPLE - Turn 4: update the planning state with partial evidence
+<reason>
+The previous bbox observation directly resolves two slots: Data Center revenue in FY24 and Gaming revenue in FY24. Automotive revenue is still unresolved, so I should keep only Automotive in target and add source evidence for the two resolved slots.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "What were NVIDIA's Data Center, Gaming, and Automotive revenues in FY24?",
+    "target": [
+      {"target": "NVIDIA Automotive revenue in FY24"}
+    ],
+    "source": [
+      {
+        "target": "NVIDIA Data Center revenue in FY24",
+        "value": "$47.5B",
+        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+      },
+      {
+        "target": "NVIDIA Gaming revenue in FY24",
+        "value": "$10.4B",
+        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+      }
+    ]
+  }
+}
+</tool_call>
+
+Observation after Turn 4:
+Planning state was updated. The current planning state still shows one unresolved slot: Automotive revenue in FY24.
+
+EXAMPLE - Turn 5: search for the remaining slot
+<reason>
+The planning state still needs NVIDIA Automotive revenue in FY24, so I should search specifically for that slot.
+</reason>
+<tool_call>
+{"name": "search", "arguments": {"query": "NVIDIA Automotive revenue FY24"}}
+</tool_call>
+
+Observation after Turn 5:
+Search returned image_path: /home/daedongai/DDAI_revised/data/MADQA_img/example_automotive.jpg.
+The image is now visible and directly shows "Automotive: $1.1B in FY24".
+
+EXAMPLE - Turn 6: update the planning state with the final resolved slot
+<reason>
+The previous search observation directly resolves the remaining Automotive revenue slot. I should clear target and add the Automotive source evidence while preserving the earlier source entries.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "What were NVIDIA's Data Center, Gaming, and Automotive revenues in FY24?",
+    "target": [],
+    "source": [
+      {
+        "target": "NVIDIA Data Center revenue in FY24",
+        "value": "$47.5B",
+        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+      },
+      {
+        "target": "NVIDIA Gaming revenue in FY24",
+        "value": "$10.4B",
+        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+      },
+      {
+        "target": "NVIDIA Automotive revenue in FY24",
+        "value": "$1.1B",
+        "source": "/home/daedongai/DDAI_revised/data/MADQA_img/example_automotive.jpg"
+      }
+    ]
+  }
+}
+</tool_call>
+
+Observation after Turn 6:
+Planning state was updated. The current planning state shows `target` is an empty list.
+
+EXAMPLE - Turn 7: finish
+<reason>
+The planning state shows that `target` is empty, so every required slot has been resolved.
+</reason>
+<end>

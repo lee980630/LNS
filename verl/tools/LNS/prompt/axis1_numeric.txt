@@ -1,0 +1,3 @@
+Objective: Search for a specific number, such as an amount, count, or percentage.
+
+Approach: Focus on tables and charts, ensuring the candidate number matches all conditions in the question.

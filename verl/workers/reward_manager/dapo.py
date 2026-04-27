@@ -88,7 +88,13 @@ class DAPORewardManager(AbstractRewardManager):
 
             data_source = data_item.non_tensor_batch[self.reward_fn_key]
 
-            extra_info = data_item.non_tensor_batch.get("extra_info", {})
+            extra_info = dict(data_item.non_tensor_batch.get("extra_info", {}) or {})
+            tool_extra_fields = data_item.non_tensor_batch.get("tool_extra_fields", None)
+            if isinstance(tool_extra_fields, dict):
+                extra_info.update(tool_extra_fields)
+            for key in ("axis1", "axis2", "axis_text"):
+                if key in data_item.non_tensor_batch and key not in extra_info:
+                    extra_info[key] = data_item.non_tensor_batch[key]
 
             rollout_reward_scores = data_item.non_tensor_batch.get("reward_scores", {})
 

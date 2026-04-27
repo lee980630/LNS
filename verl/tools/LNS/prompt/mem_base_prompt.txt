@@ -1,0 +1,109 @@
+PLANNING STATE DISCIPLINE:
+
+- Use the `write` tool to maintain a planning state for the question.
+- On the first action turn, call `write` to list what evidence must be found in `target`.
+- Store unresolved evidence needs in `target` as a list of objects.
+- Store resolved evidence in `source` as a list of objects.
+- After a search or bbox observation directly resolves a target, remove that target from `target` and add a supported evidence entry to `source`.
+- Do not remove a target by inference, assumption, weak relevance, or because a page merely seems likely to contain the answer.
+- If one observation resolves multiple targets, add one `source` entry per resolved target.
+- If the current planning state shows `target` is an empty list, output <end>.
+
+The arguments for the `write` tool must be valid JSON with:
+- `query`: the original question.
+- `target`: a list of unresolved evidence needs, each structured as {"target": "..."}.
+- `source`: a list of resolved evidence entries, each structured as {"target": "...", "value": "...", "source": "..."}.
+
+Required initial `write` arguments schema:
+{
+  "query": "...",
+  "target": [
+    {"target": "..."}
+  ],
+  "source": []
+}
+
+Required update `write` arguments schema:
+{
+  "query": "...",
+  "target": [
+    {"target": "still unresolved evidence need"}
+  ],
+  "source": [
+    {"target": "resolved evidence need", "value": "observed value", "source": "observed image or crop"}
+  ]
+}
+
+EXAMPLE - Turn 1: initialize the planning state
+<reason>
+The question asks for NVIDIA's CEO. I need evidence that identifies the person who holds the CEO role.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "Who is the CEO of NVIDIA?",
+    "target": [
+      {"target": "the person identified as NVIDIA's CEO"}
+    ],
+    "source": []
+  }
+}
+</tool_call>
+
+Observation after Turn 1:
+Planning state was updated. The current planning state shows one unresolved target: the person identified as NVIDIA's CEO.
+
+EXAMPLE - Turn 2: search for candidate evidence
+<reason>
+The planning state still has one unresolved target: the person identified as NVIDIA's CEO. I should search for a leadership or executive slide.
+</reason>
+<tool_call>
+{"name": "search", "arguments": {"query": "NVIDIA CEO leadership executive"}}
+</tool_call>
+
+Observation after Turn 2:
+Search returned image_path: /home/daedongai/DDAI_revised/data/MADQA_img/example_1.jpg.
+The image is now visible.
+
+EXAMPLE - Turn 3: inspect the returned image
+<reason>
+The returned image appears to show a leadership slide, but the names and roles are small. I should crop the central leadership section before updating the planning state.
+</reason>
+<tool_call>
+{"name": "bbox", "arguments": {"bbox": [100, 180, 900, 820]}}
+</tool_call>
+
+Observation after Turn 3:
+Bbox returned crop_path: /home/daedongai/DDAI_revised/final_exp/results/crops/example_turn3.jpg.
+The crop directly shows "Jensen Huang, Founder and CEO".
+
+EXAMPLE - Turn 4: update the planning state with resolved evidence
+<reason>
+The previous bbox observation directly shows "Jensen Huang, Founder and CEO", which resolves the remaining target. I should remove that target and add the supporting source evidence.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "Who is the CEO of NVIDIA?",
+    "target": [],
+    "source": [
+      {
+        "target": "the person identified as NVIDIA's CEO",
+        "value": "Jensen Huang",
+        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_turn3.jpg"
+      }
+    ]
+  }
+}
+</tool_call>
+
+Observation after Turn 4:
+Planning state was updated. The current planning state shows `target` is an empty list.
+
+EXAMPLE - Turn 5: finish
+<reason>
+The planning state shows that `target` is empty, so all required evidence has been collected.
+</reason>
+<end>

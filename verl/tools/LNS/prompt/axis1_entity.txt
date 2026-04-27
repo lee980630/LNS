@@ -1,0 +1,3 @@
+Objective: Search for a specific person, organization, or named entity.
+
+Approach: Focus on signature blocks and attribution sections, verifying both the entity name and any specific conditions like their role.

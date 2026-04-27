@@ -1,0 +1,146 @@
+PLANNING STATE DISCIPLINE:
+
+- Use the `write` tool to maintain a planning state for the comparative question.
+- On the first action turn, call `write` to list the comparison slots that must be found in `target_groups`.
+- For comparative questions, store unresolved comparison slots in `target_groups` as a list of objects structured as {"entity": "..."}.
+- Store resolved evidence in `source` as a list of objects.
+- After a search or bbox observation directly resolves one or more comparison slots, remove those slots from `target_groups` and add supported evidence entries to `source`.
+- Do not remove a comparison slot by inference, assumption, weak relevance, or because a page merely seems likely to contain the answer.
+- If one observation resolves multiple comparison slots, add one `source` entry per resolved slot.
+- If the current planning state shows `target_groups` is an empty list, output <end>.
+
+The arguments for the `write` tool must be valid JSON with:
+- `query`: the original comparative question.
+- `target_groups`: a list of unresolved comparison slots, each structured as {"entity": "..."}.
+- `source`: a list of resolved evidence entries, each structured as {"entity": "...", "value": "...", "source": "..."}.
+
+Required initial `write` arguments schema:
+{
+  "query": "...",
+  "target_groups": [
+    {"entity": "..."},
+    {"entity": "..."}
+  ],
+  "source": []
+}
+
+Required update `write` arguments schema:
+{
+  "query": "...",
+  "target_groups": [
+    {"entity": "still unresolved entity"}
+  ],
+  "source": [
+    {
+      "entity": "resolved entity",
+      "value": "observed value",
+      "source": "observed image or crop"
+    }
+  ]
+}
+
+EXAMPLE - Turn 1: initialize the planning state
+<reason>
+The question asks to compare NVIDIA and AMD. I need evidence for both entities.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "Compare NVIDIA and AMD by FY24 Data Center revenue.",
+    "target_groups": [
+      {"entity": "NVIDIA"},
+      {"entity": "AMD"}
+    ],
+    "source": []
+  }
+}
+</tool_call>
+
+Observation after Turn 1:
+Planning state was updated. The current planning state shows two unresolved comparison slots: NVIDIA and AMD.
+
+EXAMPLE - Turn 2: search for the first comparison slot
+<reason>
+The planning state still needs evidence for NVIDIA and AMD. I should search for NVIDIA first.
+</reason>
+<tool_call>
+{"name": "search", "arguments": {"query": "NVIDIA FY24 Data Center revenue"}}
+</tool_call>
+
+Observation after Turn 2:
+Search returned image_path: /home/daedongai/DDAI_revised/data/MADQA_img/example_nvidia.jpg.
+The image is now visible and directly shows NVIDIA's value.
+
+EXAMPLE - Turn 3: update the planning state with the first resolved slot
+<reason>
+The previous search observation directly supports NVIDIA's value. AMD is still unresolved, so I should remove only NVIDIA from target_groups and add NVIDIA's source evidence.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "Compare NVIDIA and AMD by FY24 Data Center revenue.",
+    "target_groups": [
+      {"entity": "AMD"}
+    ],
+    "source": [
+      {
+        "entity": "NVIDIA",
+        "value": "$47.5B",
+        "source": "/home/daedongai/DDAI_revised/data/MADQA_img/example_nvidia.jpg"
+      }
+    ]
+  }
+}
+</tool_call>
+
+Observation after Turn 3:
+Planning state was updated. The current planning state still shows one unresolved comparison slot: AMD.
+
+EXAMPLE - Turn 4: search for the remaining comparison slot
+<reason>
+AMD is still unresolved, so I should search for AMD.
+</reason>
+<tool_call>
+{"name": "search", "arguments": {"query": "AMD FY24 Data Center revenue"}}
+</tool_call>
+
+Observation after Turn 4:
+Search returned image_path: /home/daedongai/DDAI_revised/data/MADQA_img/example_amd.jpg.
+The image directly shows AMD's value.
+
+EXAMPLE - Turn 5: update the planning state with the final resolved slot
+<reason>
+The previous search observation directly supports AMD's value. This resolves the remaining comparison slot, so I should clear target_groups and add AMD's source evidence.
+</reason>
+<tool_call>
+{
+  "name": "write",
+  "arguments": {
+    "query": "Compare NVIDIA and AMD by FY24 Data Center revenue.",
+    "target_groups": [],
+    "source": [
+      {
+        "entity": "NVIDIA",
+        "value": "$47.5B",
+        "source": "/home/daedongai/DDAI_revised/data/MADQA_img/example_nvidia.jpg"
+      },
+      {
+        "entity": "AMD",
+        "value": "$12.6B",
+        "source": "/home/daedongai/DDAI_revised/data/MADQA_img/example_amd.jpg"
+      }
+    ]
+  }
+}
+</tool_call>
+
+Observation after Turn 5:
+Planning state was updated. The current planning state shows `target_groups` is an empty list.
+
+EXAMPLE - Turn 6: finish
+<reason>
+The planning state shows that `target_groups` is empty, so all comparison evidence has been collected.
+</reason>
+<end>

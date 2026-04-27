@@ -26,7 +26,7 @@ actor_rollout_ref:
       phase: phase1
       tool_config_path: LNS/config/tool_config/LNS_tool_config.yaml
       tool_settings:
-        local_image_root: ./corpus/img
+        local_image_root: ./data/img
 
 retriever:
   url: "http://10.32.2.11:8778/search"

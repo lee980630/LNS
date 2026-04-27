@@ -1,0 +1,2 @@
+Storage: Store evidence for two or more named targets to be compared.
+Termination: Terminate strictly when every target's memory slot in the comparison list is fully filled. Do not stop if any slot remains empty.
