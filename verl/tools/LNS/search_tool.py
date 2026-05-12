@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 class _PendingSearchRequest:
     query: str
     numeric_id: str | None
+    data_source: str | None
     future: asyncio.Future[Any]
     enqueued_at: float
 
@@ -32,12 +33,13 @@ class _BatchingSearchDispatcher:
         self._flush_task: asyncio.Task[None] | None = None
         self._session: aiohttp.ClientSession | None = None
 
-    async def search(self, query: str, numeric_id: str | None) -> Any:
+    async def search(self, query: str, numeric_id: str | None, data_source: str | None = None) -> Any:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
         request = _PendingSearchRequest(
             query=query,
             numeric_id=numeric_id,
+            data_source=data_source,
             future=future,
             enqueued_at=time.perf_counter(),
         )
@@ -94,7 +96,7 @@ class _BatchingSearchDispatcher:
 
     async def _flush_batch(self, batch: list[_PendingSearchRequest]) -> None:
         payload = [
-            {"query": request.query, "request_idx": idx, "id": request.numeric_id}
+            {"query": request.query, "request_idx": idx, "id": request.numeric_id, "data_source": request.data_source}
             for idx, request in enumerate(batch)
         ]
         max_queue_wait_ms = max((time.perf_counter() - request.enqueued_at) * 1000.0 for request in batch)
@@ -171,6 +173,7 @@ class SearchTool(BaseTool):
         self.url = config.get("retrieval_service_url", "http://localhost:5002/search")
         self.timeout = config.get("timeout", 30)
         self.k = config.get("k", 5)
+        self.allow_revisit_top_seen_page = self._coerce_bool(config.get("allow_revisit_top_seen_page", True))
         micro_batch_config = config.get("micro_batch", {})
         self.micro_batch_enabled = config.get("micro_batch_enabled", micro_batch_config.get("enabled", False))
         self.micro_batch_max_batch_size = config.get(
@@ -181,22 +184,23 @@ class SearchTool(BaseTool):
         )
         # 프로젝트 루트 경로 계산 (search_tool.py 기준으로 상위 4단계)
         self.project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-        # 이미지 파일의 로컬 루트 경로 (config에서 상대 경로로 설정 가능)
-        local_image_root = config.get("local_image_root", "./data/img")
-        # 상대 경로면 프로젝트 루트 기준으로 절대 경로로 변환
-        if local_image_root.startswith("./"):
-            self.local_image_root = os.path.join(self.project_root, local_image_root[2:])
-        else:
-            self.local_image_root = local_image_root
         logger.info(
-            "Initialized SearchTool with URL: %s, local_image_root: %s, micro_batch_enabled: %s, "
-            "micro_batch_max_batch_size: %s, micro_batch_timeout_ms: %s",
+            "Initialized SearchTool with URL: %s, allow_revisit_top_seen_page: %s, "
+            "micro_batch_enabled: %s, micro_batch_max_batch_size: %s, micro_batch_timeout_ms: %s",
             self.url,
-            self.local_image_root,
+            self.allow_revisit_top_seen_page,
             self.micro_batch_enabled,
             self.micro_batch_max_batch_size,
             self.micro_batch_timeout_ms,
         )
+
+    @staticmethod
+    def _coerce_bool(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
 
     def _get_dispatcher(self) -> _BatchingSearchDispatcher:
         loop = asyncio.get_running_loop()
@@ -216,13 +220,89 @@ class SearchTool(BaseTool):
                 self._dispatcher_registry[dispatcher_key] = dispatcher
         return dispatcher
 
-    def _resolve_local_image_path(self, image_path: str) -> str:
-        clean_path = image_path.lstrip("./")
-        for marker in ("data/img/", "corpus/img/", "corpus/image/", "img/", "image/"):
-            if marker in clean_path:
-                relative_part = clean_path.split(marker, 1)[1]
-                return os.path.join(self.local_image_root, relative_part)
-        return os.path.join(self.local_image_root, os.path.basename(clean_path))
+    def _resolve_local_image_path(self, image_path: str, is_validation: bool = False) -> str:
+        if not image_path:
+            return image_path
+
+        if os.path.isabs(image_path):
+            if os.path.exists(image_path):
+                return image_path
+            # Server returned its own absolute path; remap via the /data/ segment.
+            normalized = image_path.replace("\\", "/")
+            idx = normalized.find("/data/")
+            if idx != -1:
+                rel_path = normalized[idx + 1:]  # "data/..."
+                return os.path.normpath(os.path.join(self.project_root, rel_path))
+            return image_path
+
+        clean_path = str(image_path).replace("\\", "/")
+        while clean_path.startswith("../"):
+            clean_path = clean_path[3:]
+        while clean_path.startswith("./"):
+            clean_path = clean_path[2:]
+
+        return os.path.normpath(os.path.join(self.project_root, clean_path))
+
+    def _load_local_image(self, final_path: str) -> Image.Image | None:
+        if not os.path.exists(final_path):
+            return None
+        try:
+            return Image.open(final_path).convert("RGB")
+        except Exception as e:
+            logger.warning(f"Failed to load image {final_path}: {e}")
+            return None
+
+    def _use_static_memory_mode(self) -> bool:
+        return os.getenv("MEMORY_DYNAMIC", "TRUE") == "FALSE"
+
+    def _register_search_evidence(self, agent_data: Any, image_path: str) -> str | None:
+        if not agent_data or not hasattr(agent_data, "extra_fields"):
+            return None
+
+        extra_fields = agent_data.extra_fields
+        next_evidence_id = int(extra_fields.get("next_evidence_id", 1))
+        evidence_id = f"e{next_evidence_id}"
+        extra_fields["next_evidence_id"] = next_evidence_id + 1
+
+        source_record = {
+            "evidence_id": evidence_id,
+            "original_path": os.path.abspath(image_path),
+            "crop_path": "",
+        }
+        extra_fields.setdefault("evidence_registry", {})[evidence_id] = source_record
+        extra_fields["latest_source"] = source_record
+        return evidence_id
+
+    def _select_result_image(
+        self,
+        result_list: list[dict[str, Any]],
+        existing_image_paths: set[str],
+        is_validation: bool,
+    ) -> tuple[Image.Image | None, str | None]:
+        if self.allow_revisit_top_seen_page and result_list:
+            top_image_path = result_list[0].get("image_file")
+            if top_image_path:
+                final_path = self._resolve_local_image_path(top_image_path, is_validation=is_validation)
+                if final_path in existing_image_paths:
+                    img_obj = self._load_local_image(final_path)
+                    if img_obj is not None:
+                        return img_obj, final_path
+
+        for item in result_list:
+            image_path = item.get("image_file")
+            if not image_path:
+                continue
+
+            final_path = self._resolve_local_image_path(image_path, is_validation=is_validation)
+            if final_path in existing_image_paths:
+                logger.debug(f"Skipping duplicate image: {final_path}")
+                continue
+
+            img_obj = self._load_local_image(final_path)
+            if img_obj is not None:
+                return img_obj, final_path
+
+        return None, None
 
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> ToolResponse:
         agent_data = kwargs.get('agent_data')
@@ -243,14 +323,20 @@ class SearchTool(BaseTool):
             logger.error(f"🚨 {error_msg}")
             raise ValueError(error_msg)
 
-        # sample_id에서 숫자만 추출 (예: "train_14" -> "14")
-        numeric_id = sample_id.split("_")[-1] if sample_id else None
+        # sample_id를 원본 그대로 전달 (예: "train_14", "validation_34")
+        numeric_id = sample_id
+
+        # data_source로 train/validation 구분 (예: "slidevqa_val" → validation)
+        data_source = None
+        if agent_data and hasattr(agent_data, 'extra_fields'):
+            data_source = agent_data.extra_fields.get('data_source')
+        is_validation = (data_source == "slidevqa_val")
 
         max_retries = 3
         search_result = None
         for attempt in range(max_retries):
             try:
-                search_result = await self._get_dispatcher().search(query=query, numeric_id=numeric_id)
+                search_result = await self._get_dispatcher().search(query=query, numeric_id=numeric_id, data_source=data_source)
                 break
             except asyncio.TimeoutError:
                 if attempt < max_retries - 1:
@@ -268,6 +354,7 @@ class SearchTool(BaseTool):
             text_content = "No search results found."
             images_found = []
             image_paths_found = []
+            evidence_id = None
 
             if search_result:
                 text_content = self._format_results(search_result)
@@ -278,28 +365,24 @@ class SearchTool(BaseTool):
                         existing_paths = agent_data.extra_fields.get('image_paths', [])
                         existing_image_paths = set(existing_paths)
 
-                    for item in search_result['results']:
-                        image_path = item.get('image_file')
-                        if image_path:
-                            final_path = self._resolve_local_image_path(image_path)
-
-                            if final_path in existing_image_paths:
-                                logger.debug(f"Skipping duplicate image: {final_path}")
-                                continue
-
-                            if os.path.exists(final_path):
-                                try:
-                                    img_obj = Image.open(final_path).convert("RGB")
-                                    images_found.append(img_obj)
-                                    image_paths_found.append(final_path)
-                                    break
-                                except Exception as e:
-                                    logger.warning(f"Failed to load image {final_path}: {e}")
+                    img_obj, final_path = self._select_result_image(
+                        search_result['results'],
+                        existing_image_paths,
+                        is_validation,
+                    )
+                    if img_obj is not None and final_path is not None:
+                        images_found.append(img_obj)
+                        image_paths_found.append(final_path)
 
             if agent_data and image_paths_found:
                 if 'image_paths' not in agent_data.extra_fields:
                     agent_data.extra_fields['image_paths'] = []
                 agent_data.extra_fields['image_paths'].extend(image_paths_found)
+                if self._use_static_memory_mode():
+                    evidence_id = self._register_search_evidence(agent_data, image_paths_found[-1])
+
+            if evidence_id:
+                text_content = f"{text_content}\nevidence_id: {evidence_id}"
 
             return ToolResponse(
                 text=text_content,

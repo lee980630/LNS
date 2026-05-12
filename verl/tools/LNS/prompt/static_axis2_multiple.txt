@@ -1,0 +1,3 @@
+Storage: This question asks for multiple distinct targets. Treat each required item as a separate unresolved target, and store each resolved item separately with a clear target label.
+
+Evidence pattern: Evidence for the required targets may appear on a single page or across multiple pages. One observation may resolve multiple targets, or only a subset of them.

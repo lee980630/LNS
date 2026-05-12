@@ -77,7 +77,7 @@ class BatchRewardManager(AbstractRewardManager):
                     tool_extra = None
             if isinstance(tool_extra, dict):
                 extra.update(tool_extra)
-            for key in ("axis1", "axis2", "axis_text"):
+            for key in ("axis1", "axis2", "axis_text", "memory_state"):
                 if key in data.non_tensor_batch and key not in extra:
                     values = data.non_tensor_batch[key]
                     try:

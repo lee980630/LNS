@@ -1,0 +1,3 @@
+Storage: This question asks for a single target. Keep one unresolved target for the final required answer, and store directly supported facts with a clear target label.
+
+Evidence pattern: Evidence for the final answer may be found in one observation or across multiple observations. Do not treat an intermediate fact alone as a fully resolved answer.

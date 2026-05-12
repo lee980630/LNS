@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from typing import Any
 
@@ -74,11 +75,8 @@ def _validate_pending_target_list(value: Any, path: str = "write.target") -> tup
     if not isinstance(value, list):
         return False, f"{path} must be a list"
     for idx, item in enumerate(value):
-        if not isinstance(item, dict):
-            return False, f"{path}[{idx}] must be an object"
-        ok, reason = _validate_required_fields(item, ("target",), f"{path}[{idx}]")
-        if not ok:
-            return False, reason
+        if not isinstance(item, str) or not item.strip():
+            return False, f"{path}[{idx}] must be a non-empty string"
     return True, None
 
 
@@ -107,7 +105,7 @@ def _validate_single_write(arguments: dict[str, Any]) -> tuple[bool, str | None,
         return False, "write.source is missing", False
     source = arguments.get("source")
     if source is not None:
-        ok, reason = _validate_source_object(source, ("target", "value", "source"), "write.source")
+        ok, reason = _validate_source_object(source, ("target", "value"), "write.source")
         if not ok:
             return False, reason, False
 
@@ -120,7 +118,7 @@ def _validate_list_write(arguments: dict[str, Any]) -> tuple[bool, str | None, b
     if not ok:
         return False, reason, False
 
-    ok, reason = _validate_source_list(arguments.get("source"), ("target", "value", "source"))
+    ok, reason = _validate_source_list(arguments.get("source"), ("target", "value"))
     if not ok:
         return False, reason, False
 
@@ -133,14 +131,14 @@ def _validate_comparative_write(arguments: dict[str, Any]) -> tuple[bool, str | 
     if not ok:
         return False, reason, False
 
-    ok, reason = _validate_source_list(arguments.get("source"), ("entity", "value", "source"))
+    ok, reason = _validate_source_list(arguments.get("source"), ("entity", "value"))
     if not ok:
         return False, reason, False
 
     return True, None, target_groups == []
 
 
-def _validate_write_arguments(arguments: dict[str, Any], axis2: Any) -> tuple[bool, str | None, bool]:
+def _validate_legacy_write_arguments(arguments: dict[str, Any], axis2: Any) -> tuple[bool, str | None, bool]:
     query = arguments.get("query")
     if not isinstance(query, str) or not query.strip():
         return False, "write.query must be a non-empty string", False
@@ -151,6 +149,26 @@ def _validate_write_arguments(arguments: dict[str, Any], axis2: Any) -> tuple[bo
     if axis == "single":
         return _validate_single_write(arguments)
     return _validate_list_write(arguments)
+
+
+def _validate_static_write_arguments(arguments: dict[str, Any]) -> tuple[bool, str | None, bool]:
+    query = arguments.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return False, "write.query must be a non-empty string", False
+
+    ok, reason = _validate_pending_target_list(arguments.get("target"))
+    if not ok:
+        return False, reason, False
+
+    ok, reason = _validate_source_list(arguments.get("source"), ("target", "fact", "evidence_id"))
+    if not ok:
+        return False, reason, False
+
+    return True, None, arguments.get("target") == []
+
+
+def _use_static_memory_mode() -> bool:
+    return os.getenv("MEMORY_DYNAMIC", "TRUE") == "FALSE"
 
 
 def _validate_tool_call(raw_tool_call: str, extra_info: dict) -> tuple[bool, str | None, str | None, bool]:
@@ -183,7 +201,10 @@ def _validate_tool_call(raw_tool_call: str, extra_info: dict) -> tuple[bool, str
         if not all(isinstance(coord, (int, float)) for coord in bbox):
             return False, "bbox.bbox contains non-number values", tool_name, False
     elif tool_name == "write":
-        ok, reason, is_complete = _validate_write_arguments(arguments, extra_info.get("axis2"))
+        if _use_static_memory_mode():
+            ok, reason, is_complete = _validate_static_write_arguments(arguments)
+        else:
+            ok, reason, is_complete = _validate_legacy_write_arguments(arguments, extra_info.get("axis2"))
         if not ok:
             return False, reason, tool_name, False
         return True, None, tool_name, is_complete

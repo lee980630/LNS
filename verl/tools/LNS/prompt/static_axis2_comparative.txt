@@ -1,0 +1,3 @@
+Storage: This question asks for a comparison across multiple named targets. Treat each target's required comparison value as a separate unresolved item, and store exact, comparable values with clear target labels.
+
+Evidence pattern: Evidence for the comparison may appear on a single page or across multiple pages. One observation may resolve multiple targets, or only part of the comparison.

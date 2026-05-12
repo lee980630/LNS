@@ -201,6 +201,9 @@ trainer:
   # Maximum number of critic checkpoints to keep
   max_critic_ckpt_to_keep: null
 
+  # Keep judge_score top-k checkpoints plus the latest checkpoint; null disables best-checkpoint retention
+  best_ckpt_top_k: null
+
   # Timeout (in seconds) for Ray worker to wait for registration
   ray_wait_register_center_timeout: 300
 

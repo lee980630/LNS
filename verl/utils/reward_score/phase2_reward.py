@@ -31,18 +31,30 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
     format_score = float(format_info["format_score"])
     judge_score = float(judge_info["judge_score"])
     em_reward = float(em_info["em_reward"])
-    accuracy = 0.5 * judge_score + 0.5 * em_reward
     ndcg_value = float(ndcg_info["ndcg"])
-    memory_reward = float(memory_info["memory_reward"])
+    memory_reward     = float(memory_info["memory_reward"])
+    memory_precision  = float(memory_info["memory_precision"])
+    memory_recall     = float(memory_info["memory_recall"])
 
-    score = 0.1 * format_score + 0.5 * accuracy + 0.2 * ndcg_value + 0.2 * memory_reward
+    w_fmt   = float(os.environ.get("REWARD_W_FORMAT", 0.25))
+    w_judge = float(os.environ.get("REWARD_W_JUDGE",  0.25))
+    w_ndcg  = float(os.environ.get("REWARD_W_NDCG",   0.25))
+    w_mem   = float(os.environ.get("REWARD_W_MEMORY",  0.25))
+    
+    #score = w_fmt * format_score + w_judge * judge_score + w_ndcg * ndcg_value + w_mem * memory_reward
+    #format hard gatinig
+    if format_score == 0:
+        score = 0.0
+    else:
+        score = w_fmt * format_score + w_judge * judge_score + w_ndcg * ndcg_value + w_mem * memory_reward
 
     return {
         "score": float(score),
-        "accuracy": float(accuracy),
         "judge_score": judge_score,
         "em_reward": em_reward,
         "memory_reward": memory_reward,
+        "memory_precision": memory_precision,
+        "memory_recall": memory_recall,
         "judge_error": judge_info["judge_error"],
         "judge_model": judge_info["judge_model"],
         "judge_api_key_set": judge_info["judge_api_key_set"],

@@ -43,7 +43,9 @@ from verl.tools.LNS.prompt_builder import (
     AXIS_CLASSIFIER_TOOL_SCHEMAS,
     build_axis_classifier_messages,
     build_lns_messages,
+    get_axis2_guide_text,
     parse_axis_response,
+    _use_memory_test7_mode,
 )
 from verl.tools.schemas import ToolResponse
 from verl.tools.utils.tool_registry import initialize_tools_from_config
@@ -52,6 +54,27 @@ from verl.utils.rollout_trace import rollout_trace_op
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+_MAX_ASPECT_RATIO = 200
+
+
+def _clip_image_aspect_ratio(img: Image.Image, max_ratio: float = _MAX_ASPECT_RATIO) -> Image.Image:
+    """Crop an image so its aspect ratio stays within max_ratio."""
+    w, h = img.size
+    if w == 0 or h == 0:
+        return img
+    ratio = max(w, h) / min(w, h)
+    if ratio <= max_ratio:
+        return img
+    # Shrink the longer side so ratio == max_ratio - 1 (safe margin)
+    target_ratio = max_ratio - 1
+    if w > h:
+        new_w = int(h * target_ratio)
+        img = img.crop((0, 0, new_w, h))
+    else:
+        new_h = int(w * target_ratio)
+        img = img.crop((0, 0, w, new_h))
+    return img
 
 try:
     import httpx
@@ -217,11 +240,16 @@ class AgentData:
             "messages": [],
             "axis1": "",
             "axis2": "",
+            "axis2_guide": "",
             "axis_text": "",
             "memory_state": None,
             "latest_source": None,
             "crop_sources": [],
             "frozen_generator_image_paths": [],
+            "data_source": None,
+            "next_evidence_id": 1,
+            "evidence_registry": {},
+            "uid": None,
         }
 
 
@@ -281,9 +309,10 @@ class ToolAgentLoop(AgentLoopBase):
         )
         self.frozen_max_tokens = int(os.getenv("FROZEN_MAX_TOKENS", "1024"))
         self.frozen_reasoning_effort = os.getenv("FROZEN_REASONING_EFFORT", "minimal")
-        self.local_frozen_base_url = "http://100.84.210.95:8000/v1"
+        #self.local_frozen_base_url = "http://100.84.210.95:8000/v1"
         self.local_frozen_model = "qwen3-vl-32b-fp8-dp2"
-        self._frozen_gen_semaphore = asyncio.Semaphore(128)
+        self.local_frozen_generate_url = os.getenv("FROZEN_LOCAL_GENERATE_URL", "http://100.84.210.95:8000/generate")
+        self._frozen_gen_semaphore = asyncio.Semaphore(24)
         self.frozen_sys_prompt = (
             "You are a visual QA generator. "
             "Use only the provided images and the user question. "
@@ -361,6 +390,12 @@ class ToolAgentLoop(AgentLoopBase):
         if not isinstance(memory_state, dict):
             return []
 
+        source_paths = memory_state.get("source_paths")
+        if isinstance(source_paths, list):
+            return source_paths
+        if isinstance(source_paths, dict):
+            return [source_paths]
+
         source = memory_state.get("source")
         if isinstance(source, list):
             return source
@@ -421,9 +456,10 @@ class ToolAgentLoop(AgentLoopBase):
         except Exception:
             return
 
-    async def _call_frozen_generator(self, question: str, images: list[Image.Image]) -> str:
+    async def _call_frozen_generator(self, question: str, agent_data: AgentData) -> str:
         if self.frozen_generator_backend == "local":
-            return await self._call_local_frozen_generator(question, images)
+            return await self._call_local_frozen_generator(question, agent_data)
+        images = self._load_memory_source_images(agent_data)
         return await self._call_external_frozen_generator(question, images)
 
     async def _call_external_frozen_generator(self, question: str, images: list[Image.Image]) -> str:
@@ -499,70 +535,95 @@ class ToolAgentLoop(AgentLoopBase):
         finally:
             await self._maybe_close_openai_client(client)
 
-    async def _call_local_frozen_generator(self, question: str, images: list[Image.Image]) -> str:
-        if not _HAS_OPENAI_ASYNC:
-            logger.warning("OpenAI Async SDK not available; skipping local frozen generator call.")
+    async def _call_local_frozen_generator(self, question: str, agent_data: AgentData) -> str:
+        if httpx is None:
+            logger.warning("httpx not available; skipping local frozen generator call.")
             return ""
+
+        # Build original_images (filenames) and crop_images (base64 data URLs)
+        original_images: list[str] = []
+        crop_images: list[str] = []
+
+        for source in self._memory_source_entries(agent_data):
+            if isinstance(source, dict):
+                original_path = source.get("original_path")
+                crop_path = source.get("crop_path")
+                if original_path:
+                    original_images.append(os.path.basename(str(original_path)))
+                if crop_path and os.path.exists(str(crop_path)):
+                    try:
+                        img = Image.open(str(crop_path)).convert("RGB")
+                        data_url = self._image_to_base64_url(img)
+                        if data_url:
+                            crop_images.append(data_url)
+                    except Exception as e:
+                        logger.warning(f"Failed to load crop image {crop_path}: {e}")
+            else:
+                if source and os.path.exists(str(source)):
+                    original_images.append(os.path.basename(str(source)))
+
+        # 이미지 없으면 호출 스킵 (서버 최소 1장 요구)
+        total_images = len(original_images) + len(crop_images)
+        if total_images == 0:
+            logger.warning("No images in memory state; skipping local frozen generator call.")
+            return ""
+
+        # 최대 8장 제한
+        while len(original_images) + len(crop_images) > 8:
+            if original_images:
+                original_images.pop()
+            else:
+                crop_images.pop()
+
+        agent_data.extra_fields["frozen_generator_image_paths"] = original_images
+
+        data_source = agent_data.extra_fields.get("data_source") or ""
+        sample_id = agent_data.sample_id
+        if hasattr(sample_id, "item"):
+            try:
+                sample_id = sample_id.item()
+            except Exception:
+                pass
+        if isinstance(sample_id, bytes):
+            sample_id = sample_id.decode("utf-8", errors="replace")
+        payload = {
+            "data_source": data_source,
+            "id": sample_id,
+            "question": (question or "").strip() or ".",
+            "original_images": original_images,
+            "crop_images": crop_images,
+            "max_tokens": self.frozen_max_tokens,
+            "temperature": 0.0,
+            "system_prompt": self.frozen_sys_prompt,
+        }
 
         socks5_proxy = os.getenv("FROZEN_SOCKS5_PROXY")
-        http_client = httpx.AsyncClient(proxy=socks5_proxy) if socks5_proxy else None
-        client = AsyncOpenAI(
-            api_key="EMPTY",
-            base_url=self.local_frozen_base_url,
-            timeout=60.0,
-            max_retries=0,
-            http_client=http_client,
-        )
         max_retries = 3
-        try:
-            qtext = (question or "").strip() or "."
-            user_content = [{"type": "text", "text": f"Question: {qtext}"}]
 
-            for img in (images or [])[:4]:
-                if img is None:
-                    continue
-                base64_url = self._image_to_base64_url(img)
-                if base64_url:
-                    user_content.append({"type": "image_url", "image_url": {"url": base64_url}})
+        async with self._frozen_gen_semaphore:
+            for attempt in range(max_retries):
+                try:
+                    async with httpx.AsyncClient(proxy=socks5_proxy, timeout=120.0) as client:
+                        resp = await client.post(self.local_frozen_generate_url, json=payload)
 
-            async with self._frozen_gen_semaphore:
-                for attempt in range(max_retries):
-                    try:
-                        response = await client.chat.completions.create(
-                            model=self.local_frozen_model,
-                            messages=[{"role": "user", "content": user_content}],
-                            max_tokens=1024,
-                            temperature=0.2,
-                        )
-                        break
-                    except Exception as e:
-                        if attempt < max_retries - 1:
-                            wait = 0.5 * (attempt + 1)
-                            logger.warning(f"Local frozen generator call failed (attempt {attempt + 1}/{max_retries}): {e}, retrying in {wait}s")
-                            await asyncio.sleep(wait)
-                        else:
-                            logger.warning(f"Local frozen generator call failed: {e}")
-                            return ""
+                    if resp.status_code in (400, 404):
+                        logger.warning(f"Local frozen generator request error {resp.status_code}: {resp.text}")
+                        return ""
 
-            choices = getattr(response, "choices", None) or []
-            if not choices:
-                return ""
-            message = getattr(choices[0], "message", None)
-            content = getattr(message, "content", "") if message is not None else ""
-            if isinstance(content, list):
-                parts = []
-                for item in content:
-                    if isinstance(item, dict):
-                        parts.append(str(item.get("text", "")))
-                    elif hasattr(item, "text"):
-                        parts.append(str(getattr(item, "text", "")))
-                content = "\n".join([part for part in parts if part])
-            return (content or "").strip()
-        except Exception as e:
-            logger.warning(f"Local frozen generator call failed: {e}")
-            return ""
-        finally:
-            await self._maybe_close_openai_client(client)
+                    resp.raise_for_status()
+                    content = resp.json()["choices"][0]["message"]["content"]
+                    return (content or "").strip()
+
+                except Exception as e:
+                    if attempt < max_retries - 1:
+                        wait = 0.5 * (attempt + 1)
+                        logger.warning(f"Local frozen generator call failed (attempt {attempt + 1}/{max_retries}): {e}, retrying in {wait}s")
+                        await asyncio.sleep(wait)
+                    else:
+                        logger.warning(f"Local frozen generator call failed: {e}")
+                        return ""
+
+        return ""
 
     async def _encode_messages_without_generation(self, messages: list[dict[str, Any]]) -> list[int]:
         if self.processor is not None:
@@ -628,6 +689,8 @@ class ToolAgentLoop(AgentLoopBase):
 
         # Extract sample_id from uid (original dataset id like "train_14")
         sample_id = kwargs.get("uid", None)
+        # Extract data_source for train/validation routing (top-level parquet column)
+        data_source = kwargs.get("data_source")
 
         # Extract reference_page and agent_index for trajectory logging
         reference_page = kwargs.get("reference_page", [])
@@ -667,6 +730,11 @@ class ToolAgentLoop(AgentLoopBase):
         agent_data.extra_fields["axis1"] = axis1
         agent_data.extra_fields["axis2"] = axis2
         agent_data.extra_fields["axis_text"] = axis_text
+        if _use_memory_test7_mode():
+            agent_data.extra_fields["axis2_guide"] = get_axis2_guide_text(axis2)
+        agent_data.extra_fields["data_source"] = data_source
+        if sample_id is not None:
+            agent_data.extra_fields["uid"] = sample_id
 
         # State machine loop
         state = AgentState.PENDING
@@ -838,8 +906,7 @@ class ToolAgentLoop(AgentLoopBase):
                 logger.info("Terminating sequence due to <end>")
                 if self.phase == "phase2":
                     question = agent_data.question or ""
-                    images = self._load_memory_source_images(agent_data)
-                    answer_text = await self._call_frozen_generator(question, images)
+                    answer_text = await self._call_frozen_generator(question, agent_data)
                     answer_message = {"role": "assistant", "content": f"<answer>{answer_text}</answer>"}
                     agent_data.messages.append(answer_message)
                     agent_data.extra_fields.setdefault("messages", []).append(
@@ -884,6 +951,7 @@ class ToolAgentLoop(AgentLoopBase):
                     valid_images = [img for img in tool_response.image if img is not None]
                 elif tool_response.image is not None:
                     valid_images = [tool_response.image]
+            valid_images = [_clip_image_aspect_ratio(img) for img in valid_images]
 
             # Create message from tool response
             if valid_images or tool_response.video:

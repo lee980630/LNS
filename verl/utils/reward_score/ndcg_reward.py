@@ -39,12 +39,7 @@ def _to_list(value: Any) -> list:
 
 def _normalize_doc_id(doc: Any) -> str:
     s = str(doc)
-    s = os.path.splitext(s)[0]
-    if "_" in s:
-        last = s.split("_")[-1]
-        if last.isdigit():
-            return last
-    return s
+    return os.path.splitext(s)[0]
 
 
 def _basename_no_ext(path: Any) -> str:
@@ -95,11 +90,14 @@ def compute_ndcg_reward(extra_info: dict | None) -> dict[str, Any]:
     retrieved_basenames = [_basename_no_ext(item) for item in retrieved]
     retrieved_norm = [_normalize_doc_id(x) for x in retrieved_basenames]
 
+    seen: set[str] = set()
+    retrieved_dedup = [x for x in retrieved_norm if not (x in seen or seen.add(x))]
+
     reference_raw = extract_reference_docs(extra_info)
     reference_norm = [_normalize_doc_id(x) for x in reference_raw]
 
     return {
-        "ndcg": float(_ndcg(retrieved_norm, reference_norm)),
+        "ndcg": float(_ndcg(retrieved_dedup, reference_norm)),
         "retrieved_doc": json.dumps(retrieved_basenames, ensure_ascii=False),
         "golden_doc": json.dumps(reference_norm, ensure_ascii=False),
         "retrieved_count": len(retrieved_norm),

@@ -13,7 +13,7 @@ PLANNING STATE DISCIPLINE:
 The arguments for the `write` tool must be valid JSON with:
 - `query`: the original multi-slot question.
 - `target`: a list of unresolved evidence slots, each structured as {"target": "..."}.
-- `source`: a list of resolved evidence entries, each structured as {"target": "...", "value": "...", "source": "..."}.
+- `source`: a list of resolved evidence entries, each structured as {"target": "...", "value": "..."}.
 
 Required initial `write` arguments schema:
 {
@@ -34,8 +34,7 @@ Required update `write` arguments schema:
   "source": [
     {
       "target": "resolved evidence slot",
-      "value": "observed value",
-      "source": "observed image or crop"
+      "value": "observed value"
     }
   ]
 }
@@ -101,13 +100,11 @@ The previous bbox observation directly resolves two slots: Data Center revenue i
     "source": [
       {
         "target": "NVIDIA Data Center revenue in FY24",
-        "value": "$47.5B",
-        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+        "value": "$47.5B"
       },
       {
         "target": "NVIDIA Gaming revenue in FY24",
-        "value": "$10.4B",
-        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+        "value": "$10.4B"
       }
     ]
   }
@@ -142,18 +139,15 @@ The previous search observation directly resolves the remaining Automotive reven
     "source": [
       {
         "target": "NVIDIA Data Center revenue in FY24",
-        "value": "$47.5B",
-        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+        "value": "$47.5B"
       },
       {
         "target": "NVIDIA Gaming revenue in FY24",
-        "value": "$10.4B",
-        "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_revenue_table.jpg"
+        "value": "$10.4B"
       },
       {
         "target": "NVIDIA Automotive revenue in FY24",
-        "value": "$1.1B",
-        "source": "/home/daedongai/DDAI_revised/data/MADQA_img/example_automotive.jpg"
+        "value": "$1.1B"
       }
     ]
   }

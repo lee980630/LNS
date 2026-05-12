@@ -21,6 +21,7 @@ This trainer supports model-agonistic model initialization with huggingface
 import json
 import os
 import re
+import shutil
 import uuid
 from collections import defaultdict
 from copy import deepcopy
@@ -475,7 +476,10 @@ class RayPPOTrainer:
                 value = json.loads(text.strip())
             except json.JSONDecodeError:
                 return text.strip()
-            return json.dumps(value, ensure_ascii=False, indent=2)
+            if not isinstance(value, dict):
+                return json.dumps(value, ensure_ascii=False)
+            lines = [f'  "{k}": {json.dumps(v, ensure_ascii=False)}' for k, v in value.items()]
+            return '{\n' + ',\n'.join(lines) + '\n}'
 
         def _format_message_content(content):
             if not isinstance(content, str):
@@ -489,12 +493,15 @@ class RayPPOTrainer:
             formatted = re.sub(r"</reason>\s*(?=<end>)", "</reason>\n\n", formatted)
             return formatted.strip()
 
-        def _extract_raw_block(content, start_tag, end_tag):
+        def _extract_raw_block(content, start_tag, end_tag, content_formatter=None):
             pattern = rf"{re.escape(start_tag)}\s*(.*?)\s*{re.escape(end_tag)}"
             match = re.search(pattern, content, re.DOTALL)
             if not match:
                 return None
-            return f"{start_tag}\n{match.group(1).strip()}\n{end_tag}"
+            inner = match.group(1).strip()
+            if content_formatter:
+                inner = content_formatter(inner)
+            return f"{start_tag}\n{inner}\n{end_tag}"
 
         def _parse_assistant_message(message):
             formatted_message = {}
@@ -511,7 +518,7 @@ class RayPPOTrainer:
             if reason_block:
                 formatted_message["reason"] = reason_block
 
-            tool_block = _extract_raw_block(content, "<tool_call>", "</tool_call>")
+            tool_block = _extract_raw_block(content, "<tool_call>", "</tool_call>", _pretty_json_text)
             if tool_block:
                 formatted_message["tool"] = tool_block
             elif re.search(r"<end>\s*$", content.strip()):
@@ -556,7 +563,49 @@ class RayPPOTrainer:
 
             return formatted_messages
 
-        pretty_log = os.getenv("VERL_PRETTY_ROLLOUT_LOG", "0") == "1"
+        def _parse_output_messages(output_text):
+            if not isinstance(output_text, str):
+                return []
+
+            text = output_text.strip()
+            if not text:
+                return []
+
+            assistant_block_re = re.compile(
+                r"\s*(?:assistant\s*)?(?P<content>(?:<reason>.*?</reason>\s*(?:<tool_call>.*?</tool_call>|<end>)|<answer>.*?</answer>))",
+                re.S,
+            )
+            tool_response_re = re.compile(r"\s*(?:user\s*)?(?P<content><tool_response>.*?</tool_response>)", re.S)
+
+            messages = []
+            cursor = 0
+            turn = 1
+
+            while cursor < len(text):
+                assistant_match = assistant_block_re.match(text, cursor)
+                if assistant_match is None:
+                    break
+
+                assistant_content = assistant_match.group("content").strip()
+                message = {
+                    "role": "assistant",
+                    "turn": turn,
+                    "content": assistant_content,
+                    "tools": [],
+                }
+                cursor = assistant_match.end()
+
+                tool_response_match = tool_response_re.match(text, cursor)
+                if tool_response_match is not None:
+                    observation = _extract_tag_content(tool_response_match.group("content"), "tool_response")
+                    if observation:
+                        message["tools"].append({"content": observation})
+                    cursor = tool_response_match.end()
+
+                messages.append(message)
+                turn += 1
+
+            return messages
 
         os.makedirs(dump_path, exist_ok=True)
         filename = os.path.join(dump_path, f"{self.global_steps}.jsonl")
@@ -578,21 +627,207 @@ class RayPPOTrainer:
         for i in range(n):
             entry = {k: _json_safe(v[i]) for k, v in base_data.items()}
             messages = entry.get("messages")
+            final_memory_state = entry.pop("memory_state", None)
             entry.pop("axis_text", None)
+            entry = {
+                "train_id": entry.pop("train_id", None),
+                "axis1": entry.pop("axis1", ""),
+                "axis2": entry.pop("axis2", ""),
+                "final_memory_state": final_memory_state,
+                **entry,
+            }
             if messages is not None:
                 entry["messages"] = _format_messages(messages)
-            if pretty_log:
-                lines.append(json.dumps(entry, ensure_ascii=False, indent=2))
-            else:
-                lines.append(json.dumps(entry, ensure_ascii=False))
+            lines.append(json.dumps(entry, ensure_ascii=False))
 
         with open(filename, "w") as f:
-            if pretty_log:
-                f.write("\n\n".join(lines) + "\n")
-            else:
-                f.write("\n".join(lines) + "\n")
+            f.write("\n".join(lines) + "\n")
 
         print(f"Dumped generations to {filename}")
+
+        def _parse_json_string(value):
+            if not isinstance(value, str):
+                return value
+            text = value.strip()
+            if not text:
+                return value
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return value
+
+        def _extract_tag_content(text, tag):
+            if not isinstance(text, str):
+                return text
+            match = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", text, re.S)
+            if match:
+                return match.group(1).strip()
+            return text.strip()
+
+        def _parse_tool_display(tool_raw):
+            if not isinstance(tool_raw, str) or not tool_raw.strip():
+                return {}
+
+            if tool_raw.strip() == "<end>":
+                return {"tool_name": "end"}
+
+            tc_m = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", tool_raw, re.S)
+            if not tc_m:
+                return {"tool_raw": tool_raw.strip()}
+
+            try:
+                tool_call = json.loads(tc_m.group(1))
+            except json.JSONDecodeError:
+                return {"tool_raw": tool_raw.strip()}
+
+            display = {"tool_name": tool_call.get("name", "")}
+            if "arguments" in tool_call:
+                display["tool_arguments"] = tool_call["arguments"]
+            return display
+
+        def _parse_observation_display(observation):
+            if not isinstance(observation, str):
+                return observation
+
+            obs = observation.strip()
+            if not obs:
+                return observation
+
+            if "\nMemory state:\n" in obs:
+                summary, _, memory_state_raw = obs.partition("\nMemory state:\n")
+                memory_state = _parse_json_string(memory_state_raw)
+                if isinstance(memory_state, (dict, list)):
+                    return {
+                        "summary": summary.strip(),
+                        "memory_state": memory_state,
+                    }
+                return {"observation_raw": obs}
+
+            numbered_results = []
+            for line in obs.splitlines():
+                match = re.match(r"\[(\d+)\]\s+(.*)", line.strip())
+                if not match:
+                    numbered_results = []
+                    break
+                numbered_results.append(match.group(2))
+            if numbered_results:
+                return numbered_results
+
+            parsed = _parse_json_string(obs)
+            return parsed if isinstance(parsed, (dict, list)) else obs
+
+        def _format_memory_reward(entry):
+            reward = entry.get("memory_reward")
+            recall = entry.get("memory_recall")
+            precision = entry.get("memory_precision")
+
+            if reward is None:
+                return None
+            if recall is None or precision is None:
+                return reward
+            return f"{reward} (memory_recall: {recall}, memory_precision: {precision})"
+
+        def _format_pretty_message(message):
+            if not isinstance(message, dict):
+                return None
+
+            if message.get("role") in {"system", "user"}:
+                return None
+
+            pretty_message = {}
+            for key in ("turn", "stage"):
+                if key in message:
+                    pretty_message[key] = message[key]
+
+            reason = message.get("reason")
+            if reason:
+                pretty_message["reason"] = _extract_tag_content(reason, "reason")
+
+            tool_display = _parse_tool_display(message.get("tool"))
+            pretty_message.update(tool_display)
+
+            answer = message.get("answer")
+            if answer:
+                pretty_message["answer"] = _extract_tag_content(answer, "answer")
+
+            content = message.get("content")
+            if content and "answer" not in pretty_message:
+                pretty_message["content"] = content.strip() if isinstance(content, str) else content
+
+            observation = message.get("observation")
+            if observation:
+                parsed_observation = _parse_observation_display(observation)
+                if isinstance(parsed_observation, dict) and "observation_raw" in parsed_observation:
+                    pretty_message.update(parsed_observation)
+                else:
+                    pretty_message["observation"] = parsed_observation
+
+            observations = message.get("observations")
+            if observations:
+                pretty_message["observations"] = [_parse_observation_display(obs) for obs in observations]
+
+            return pretty_message or None
+
+        def _format_pretty_entry(entry):
+            messages = entry.get("messages")
+            if messages is None:
+                messages = _parse_output_messages(entry.get("output"))
+
+            metrics = {
+                "score": entry.get("score"),
+                "format_score": entry.get("format_score"),
+                "ndcg": entry.get("ndcg"),
+            }
+            memory_reward = _format_memory_reward(entry)
+            if memory_reward is not None:
+                metrics["memory_reward"] = memory_reward
+
+            judge = {
+                "judge_score": entry.get("judge_score"),
+                "judge_model": entry.get("judge_model"),
+                "judge_api_key_set": entry.get("judge_api_key_set"),
+                "judge_parse_ok": entry.get("judge_parse_ok"),
+                "judge_response": _parse_json_string(entry.get("judge_response_trunc")),
+                "judge_error": entry.get("judge_error"),
+            }
+
+            pretty_entry = {
+                "train_id": entry.get("train_id"),
+                "axis": f"{entry.get('axis1', '')}/{entry.get('axis2', '')}",
+                "step": entry.get("step"),
+                "gts": entry.get("gts"),
+                "metrics": metrics,
+                "judge": judge,
+                "docs": {
+                    "retrieved_doc": _parse_json_string(entry.get("retrieved_doc")),
+                    "golden_doc": _parse_json_string(entry.get("golden_doc")),
+                    "retrieved_count": entry.get("retrieved_count"),
+                    "reference_count": entry.get("reference_count"),
+                },
+                "messages": [],
+            }
+
+            format_fail_reason = entry.get("format_fail_reason")
+            if format_fail_reason:
+                pretty_entry["format_fail_reason"] = format_fail_reason
+
+            for message in messages or []:
+                pretty_message = _format_pretty_message(message)
+                if pretty_message is not None:
+                    pretty_entry["messages"].append(pretty_message)
+
+            return pretty_entry
+
+        parsed_entries = [json.loads(line) for line in lines if line.strip()]
+
+        pretty_dir = dump_path.rstrip("/") + "_pretty"
+        os.makedirs(pretty_dir, exist_ok=True)
+        pretty_filename = os.path.join(pretty_dir, f"{self.global_steps}.json")
+        pretty_entries = [_format_pretty_entry(e) for e in parsed_entries]
+        with open(pretty_filename, "w") as f:
+            json.dump(pretty_entries, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        print(f"Dumped pretty to {pretty_filename}")
 
     def _log_rollout_data(
         self, batch: DataProto, reward_extra_infos_dict: dict, timing_raw: dict, rollout_data_dir: str
@@ -614,6 +849,8 @@ class RayPPOTrainer:
             for key in ("messages", "axis1", "axis2"):
                 if key in batch.non_tensor_batch:
                     reward_extra_infos_to_dump[key] = batch.non_tensor_batch[key]
+            if "uid" in batch.non_tensor_batch:
+                reward_extra_infos_to_dump["train_id"] = batch.non_tensor_batch["uid"]
             if "request_id" in batch.non_tensor_batch:
                 reward_extra_infos_dict.setdefault(
                     "request_id",
@@ -748,6 +985,9 @@ class RayPPOTrainer:
         sample_scores = []
         sample_turns = []
         sample_uids = []
+        sample_messages = []
+        sample_axis1 = []
+        sample_axis2 = []
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -817,6 +1057,12 @@ class RayPPOTrainer:
             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
             sample_inputs.extend(input_texts)
             sample_uids.extend(test_batch.non_tensor_batch["uid"])
+            if "messages" in test_batch.non_tensor_batch:
+                sample_messages.extend(test_batch.non_tensor_batch["messages"].tolist())
+            if "axis1" in test_batch.non_tensor_batch:
+                sample_axis1.extend(test_batch.non_tensor_batch["axis1"].tolist())
+            if "axis2" in test_batch.non_tensor_batch:
+                sample_axis2.extend(test_batch.non_tensor_batch["axis2"].tolist())
 
             # evaluate using reward_function
             result = self._compute_or_extract_reward(test_batch, reward_fn=self.val_reward_fn, return_dict=True)
@@ -845,12 +1091,20 @@ class RayPPOTrainer:
         # dump generations
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
         if val_data_dir:
+            reward_extra_infos_to_dump = reward_extra_infos_dict.copy()
+            reward_extra_infos_to_dump["train_id"] = sample_uids
+            if len(sample_messages) == len(sample_scores):
+                reward_extra_infos_to_dump["messages"] = sample_messages
+            if len(sample_axis1) == len(sample_scores):
+                reward_extra_infos_to_dump["axis1"] = sample_axis1
+            if len(sample_axis2) == len(sample_scores):
+                reward_extra_infos_to_dump["axis2"] = sample_axis2
             self._dump_generations(
                 inputs=sample_inputs,
                 outputs=sample_outputs,
                 gts=sample_gts,
                 scores=sample_scores,
-                reward_extra_infos_dict=reward_extra_infos_dict,
+                reward_extra_infos_dict=reward_extra_infos_to_dump,
                 dump_path=val_data_dir,
             )
 
@@ -871,6 +1125,7 @@ class RayPPOTrainer:
     def _val_metrics_update(self, data_sources, sample_uids, reward_extra_infos_dict, sample_turns):
         data_src2var2metric2val = process_validation_metrics(data_sources, sample_uids, reward_extra_infos_dict)
         metric_dict = {}
+        val_outcome_vars = {"reward", "judge_score", "ndcg", "memory_reward"}
         for data_source, var2metric2val in data_src2var2metric2val.items():
             core_var = "acc" if "acc" in var2metric2val else "reward"
             for var_name, metric2val in var2metric2val.items():
@@ -886,6 +1141,9 @@ class RayPPOTrainer:
                         metric_sec = "val-aux"
                     pfx = f"{metric_sec}/{data_source}/{var_name}/{metric_name}"
                     metric_dict[pfx] = metric_val
+
+                    if var_name in val_outcome_vars and metric_name == f"mean@{n_max}":
+                        metric_dict[f"val_outcome/{data_source}/{var_name}"] = metric_val
 
         if len(sample_turns) > 0:
             sample_turns = np.concatenate(sample_turns)
@@ -1106,8 +1364,199 @@ class RayPPOTrainer:
             rm_resource_pool=rm_resource_pool,
         )
 
-    def _save_checkpoint(self):
+    def _checkpoint_root_dir(self) -> str:
+        checkpoint_root = self.config.trainer.default_local_dir
+        if not os.path.isabs(checkpoint_root):
+            checkpoint_root = os.path.join(os.getcwd(), checkpoint_root)
+        return checkpoint_root
+
+    def _checkpoint_global_step_folder(self, step: int) -> str:
+        return os.path.join(self._checkpoint_root_dir(), f"global_step_{step}")
+
+    def _is_async_checkpoint_save(self) -> bool:
+        checkpoint_config = self.config.actor_rollout_ref.actor.checkpoint
+        return (
+            hasattr(checkpoint_config, "async_save")
+            and checkpoint_config.async_save
+            or ("async_save" in checkpoint_config and checkpoint_config["async_save"])
+        )
+
+    @staticmethod
+    def _to_finite_float(value: Any) -> float | None:
+        try:
+            score = float(value)
+        except (TypeError, ValueError):
+            return None
+        return score if np.isfinite(score) else None
+
+    def _best_ckpt_top_k(self) -> int:
+        top_k = self.config.trainer.get("best_ckpt_top_k", None)
+        if top_k in (None, "", "none", "None", "null", "Null"):
+            return 0
+        try:
+            return max(int(top_k), 0)
+        except (TypeError, ValueError):
+            print(f"Invalid trainer.best_ckpt_top_k={top_k!r}; best checkpoint retention disabled.")
+            return 0
+
+    def _best_ckpt_enabled(self) -> bool:
+        return self._best_ckpt_top_k() > 0
+
+    def _best_ckpt_records_path(self) -> str:
+        return os.path.join(self._checkpoint_root_dir(), "best_checkpoints.json")
+
+    def _load_best_ckpt_records(self) -> list[dict[str, Any]]:
+        records_path = self._best_ckpt_records_path()
+        try:
+            with open(records_path, encoding="utf-8") as f:
+                payload = json.load(f)
+        except FileNotFoundError:
+            return []
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"Could not read best checkpoint records from {records_path}: {exc}")
+            return []
+
+        if isinstance(payload, dict):
+            records = payload.get("records", [])
+        elif isinstance(payload, list):
+            records = payload
+        else:
+            records = []
+        if not isinstance(records, list):
+            return []
+
+        valid_records = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            score = self._to_finite_float(record.get("score"))
+            step = record.get("step")
+            path = record.get("path")
+            if score is None or step is None or not path:
+                continue
+            try:
+                step = int(step)
+            except (TypeError, ValueError):
+                continue
+            abs_path = path if os.path.isabs(str(path)) else os.path.join(self._checkpoint_root_dir(), str(path))
+            if os.path.exists(abs_path):
+                valid_records.append({**record, "step": step, "score": score, "path": os.path.abspath(abs_path)})
+        return valid_records
+
+    def _write_best_ckpt_records(self, records: list[dict[str, Any]]) -> None:
+        os.makedirs(self._checkpoint_root_dir(), exist_ok=True)
+        payload = {
+            "metric": "judge_score",
+            "top_k": self._best_ckpt_top_k(),
+            "records": records,
+        }
+        with open(self._best_ckpt_records_path(), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=True, indent=2)
+
+    def _mean_val_outcome_metric(self, metrics: dict[str, Any], var_name: str) -> float | None:
+        suffix = f"/{var_name}"
+        values = [
+            value
+            for key, raw_value in metrics.items()
+            if key.startswith("val_outcome/") and key.endswith(suffix)
+            for value in [self._to_finite_float(raw_value)]
+            if value is not None
+        ]
+        return float(np.mean(values)) if values else None
+
+    def _resolve_best_ckpt_score(self, metrics: dict[str, Any] | None) -> tuple[float | None, dict[str, float]]:
+        if not metrics:
+            return None, {}
+
+        if "judge_score" in metrics:
+            score = self._to_finite_float(metrics["judge_score"])
+            return score, {"judge_score": score} if score is not None else {}
+
+        score = self._mean_val_outcome_metric(metrics, "judge_score")
+        return score, {"judge_score": score} if score is not None else {}
+
+    def _safe_remove_checkpoint_folder(self, checkpoint_path: str) -> None:
+        abs_path = os.path.abspath(checkpoint_path)
+        checkpoint_root = os.path.abspath(self._checkpoint_root_dir())
+        basename = os.path.basename(abs_path)
+        if not abs_path.startswith(checkpoint_root + os.sep) or not basename.startswith("global_step_"):
+            print(f"Skip removing suspicious checkpoint path: {abs_path}")
+            return
+        if os.path.exists(abs_path):
+            print(f"Removing non-top checkpoint: {abs_path}")
+            shutil.rmtree(abs_path, ignore_errors=True)
+
+    def _write_latest_checkpoint_tracker(self, records: list[dict[str, Any]]) -> None:
+        if not records or self._is_async_checkpoint_save():
+            return
+        latest_step = max(int(record["step"]) for record in records)
+        tracker_path = os.path.join(self._checkpoint_root_dir(), "latest_checkpointed_iteration.txt")
+        with open(tracker_path, "w", encoding="utf-8") as f:
+            f.write(str(latest_step))
+
+    def _apply_best_checkpoint_retention(self, metrics: dict[str, Any] | None) -> None:
+        if not self._best_ckpt_enabled():
+            return
+        if self._is_async_checkpoint_save():
+            print("skip best checkpoint retention when async_save is True")
+            return
+
+        score, components = self._resolve_best_ckpt_score(metrics)
+        if score is None:
+            print(
+                f"Skip best checkpoint retention for global_step_{self.global_steps}: "
+                "no valid judge_score metric."
+            )
+            return
+
+        current_path = self._checkpoint_global_step_folder(self.global_steps)
+        records = [
+            record
+            for record in self._load_best_ckpt_records()
+            if int(record.get("step", -1)) != int(self.global_steps)
+            and os.path.abspath(record.get("path", "")) != os.path.abspath(current_path)
+        ]
+        records.append(
+            {
+                "step": int(self.global_steps),
+                "score": float(score),
+                "path": os.path.abspath(current_path),
+                "metric": "judge_score",
+                "components": components,
+            }
+        )
+
+        def ranking_key(record: dict[str, Any]):
+            record_score = float(record["score"])
+            record_step = int(record["step"])
+            return (-record_score, -record_step)
+
+        ranked_records = sorted(records, key=ranking_key)
+        retained_records_by_path = {
+            os.path.abspath(record["path"]): record for record in ranked_records[: self._best_ckpt_top_k()]
+        }
+        latest_record = max(records, key=lambda record: int(record["step"]))
+        retained_records_by_path.setdefault(os.path.abspath(latest_record["path"]), latest_record)
+
+        retained_records = list(retained_records_by_path.values())
+        retained_paths = {os.path.abspath(record["path"]) for record in retained_records}
+
+        for record in records:
+            path = os.path.abspath(record["path"])
+            if path not in retained_paths:
+                self._safe_remove_checkpoint_folder(path)
+
+        retained_records = sorted(retained_records, key=lambda record: int(record["step"]))
+        self._write_best_ckpt_records(retained_records)
+        self._write_latest_checkpoint_tracker(retained_records)
+        best_summary = [(record["step"], round(float(record["score"]), 6)) for record in retained_records]
+        print(f"Best checkpoint retention kept: {best_summary}")
+
+    def _save_checkpoint(self, metrics: dict[str, Any] | None = None):
         from verl.utils.fs import local_mkdir_safe
+
+        if metrics is None and getattr(self, "_last_val_metrics_step", None) == self.global_steps:
+            metrics = getattr(self, "_last_val_metrics", None)
 
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         local_global_step_folder = os.path.join(
@@ -1160,20 +1609,16 @@ class RayPPOTrainer:
         torch.save(dataloader_state_dict, dataloader_local_path)
 
         # latest checkpointed iteration tracker (for atomic usage)
-        if (
-            hasattr(self.config.actor_rollout_ref.actor.checkpoint, "async_save")
-            and self.config.actor_rollout_ref.actor.checkpoint.async_save
-        ) or (
-            "async_save" in self.config.actor_rollout_ref.actor.checkpoint
-            and self.config.actor_rollout_ref.actor.checkpoint["async_save"]
-        ):
+        if self._is_async_checkpoint_save():
             print("skip write latest_checkpointed_iteration.txt when async_save is True")
+            self._apply_best_checkpoint_retention(metrics)
             return
         local_latest_checkpointed_iteration = os.path.join(
             self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt"
         )
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
+        self._apply_best_checkpoint_retention(metrics)
 
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
@@ -1721,12 +2166,12 @@ class RayPPOTrainer:
                             # Log reward sub-metrics (e.g., score/format_score/ndcg/memory_reward) if present
                             for _key in (
                                 "score",
-                                "accuracy",
                                 "judge_score",
-                                "em_reward",
                                 "format_score",
                                 "ndcg",
                                 "memory_reward",
+                                "memory_precision",
+                                "memory_recall",
                                 "judge_weight",
                                 "ndcg_weight",
                             ):
@@ -1805,6 +2250,8 @@ class RayPPOTrainer:
                 ):
                     with marked_timer("testing", timing_raw, color="green"):
                         val_metrics: dict = self._validate()
+                        self._last_val_metrics = val_metrics
+                        self._last_val_metrics_step = self.global_steps
                         if is_last_step:
                             last_val_metrics = val_metrics
                     metrics.update(val_metrics)

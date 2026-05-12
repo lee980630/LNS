@@ -27,14 +27,7 @@ def _basename_no_ext(path: Any) -> str:
 
 def _normalize_doc_id(doc: Any) -> str:
     s = str(doc)
-    s = os.path.splitext(s)[0]
-    if "_crop_" in s:
-        s = s.split("_crop_", 1)[0]
-    if "_" in s:
-        last = s.split("_")[-1]
-        if last.isdigit():
-            return last
-    return s
+    return os.path.splitext(s)[0]
 
 
 def _doc_id_from_path(path: Any) -> str | None:
@@ -58,6 +51,12 @@ def _doc_id_from_text(text: Any) -> str | None:
 def _iter_source_entries(memory_state: Any) -> list[Any]:
     if not isinstance(memory_state, dict):
         return []
+
+    source_paths = memory_state.get("source_paths")
+    if isinstance(source_paths, list):
+        return source_paths
+    if isinstance(source_paths, dict):
+        return [source_paths]
 
     source = memory_state.get("source")
     if isinstance(source, list):

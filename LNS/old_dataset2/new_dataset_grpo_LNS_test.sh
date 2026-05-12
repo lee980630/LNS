@@ -1,4 +1,5 @@
 set -x
+#grpo, lns data, weight 0.25,0.25,0.25,0.25
 
 # =============================================================================
 # 1. 환경 설정
@@ -11,16 +12,21 @@ set -x
 # =============================================================================
 export ASYNC_REWARD=1
 
+pip install google-generativeai --break-system-packages > /dev/null 2>&1
+
 if [ -f .env ]; then
     echo ">>> .env 파일 로드 중..."
     export $(grep -v '^#' .env | xargs)
 fi
 
 export PYTHONNOUSERSITE=1
-export VERL_PRETTY_ROLLOUT_LOG=1
 
-n_gpus=2
-export CUDA_VISIBLE_DEVICES=0,1
+export FROZEN_SOCKS5_PROXY=socks5://localhost:1055
+frozen_generator_backend="local"  # local or external
+export FROZEN_GENERATOR_BACKEND="$frozen_generator_backend"
+
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-2,3}"
+n_gpus=$(awk -F',' '{print NF}' <<< "$CUDA_VISIBLE_DEVICES")
 
 # Ray 임시 디렉토리 설정 (AF_UNIX 경로 길이 제한 107바이트 대응)
 mkdir -p /tmp/ray_$USER
@@ -35,23 +41,26 @@ export SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK=True
 sglang_attention_backend="${SGLANG_ATTENTION_BACKEND:-triton}"
 sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 
-#phsae 설정
-experiment_name='gspo_phase1_revised'
-project_name='DDAI_revised'
+#phase 설정
+experiment_name='LNS_grpo_0.25_0.25_0.25_0.25'
+project_name='new_dataset_LNS'
 # 모델 경로 (필요 시 환경변수/override로 변경)
 model_path="Qwen/Qwen3-VL-8B-Instruct"
 
-
-
+# Reward 가중치 (환경변수로 오버라이드 가능)
+export REWARD_W_FORMAT="${REWARD_W_FORMAT:-0.25}"
+export REWARD_W_JUDGE="${REWARD_W_JUDGE:-0.25}"
+export REWARD_W_NDCG="${REWARD_W_NDCG:-0.25}"
+export REWARD_W_MEMORY="${REWARD_W_MEMORY:-0.25}"
 
 # 배치 크기 설정
 # - train_batch_size: 원본 프롬프트 수
 # - n_agent: 프롬프트당 생성할 응답 수
-train_batch_size=16
-ppo_mini_batch_size=4
-ppo_micro_batch_size_per_gpu=1
-log_prob_micro_batch_size_per_gpu=1
-n_agent=1
+train_batch_size=64
+ppo_mini_batch_size=16
+ppo_micro_batch_size_per_gpu=8
+log_prob_micro_batch_size_per_gpu=8
+n_agent=8
 
 # 기타 설정
 tensor_model_parallel_size=1
@@ -59,13 +68,17 @@ max_turns=10
 
 # Retriever 설정
 search_url="http://163.239.28.21:5002/search"
-
-# 이미지 경로 설정 (프로젝트 루트 기준 상대 경로)
-local_image_root="./data/img"
+allow_revisit_top_seen_page="${ALLOW_REVISIT_TOP_SEEN_PAGE:-true}"
 
 #Total max response length
-single_turn_max_response_length=2048
+single_turn_max_response_length=512
 total_max_response_length=$((single_turn_max_response_length * max_turns))
+
+# Frozen Generator 설정 (Phase 2)
+frozen_model="gpt-5-mini-2025-08-07"
+export FROZEN_MODEL_NAME="${FROZEN_MODEL_NAME:-$frozen_model}"
+export FROZEN_API_KEY="${FROZEN_API_KEY:-$OPENAI_API_KEY}"
+export FROZEN_BASE_URL="${FROZEN_BASE_URL:-$OPENAI_BASE_URL}"
 
 # =============================================================================
 # 3. 로그 디렉토리 생성
@@ -77,33 +90,18 @@ mkdir -p ./logs
 # =============================================================================
 export RAY_memory_usage_threshold=0.995
 
-# =============================================================================
-# 5. 훈련 실행 (Phase 1: NDCG + memory source F1, no format gate)
-# =============================================================================
-echo "=========================================="
-echo "GSPO Phase 1 Training - NDCG + Memory (No format gate)"
-echo "=========================================="
-echo "모델: $model_path"
-echo "배치 크기: $train_batch_size × $n_agent = $((train_batch_size * n_agent))"
-echo "----------------------------------------"
-echo "Reward: 0.1*Format + 0.6*NDCG + 0.3*MemoryF1"
-echo "Generation: phase1 (no frozen generator)"
-echo "Unified log: $UNIFIED_LOG_PATH"
-echo "=========================================="
-# ===========================================================================
+
 ulimit -n 65535
 
 PROJECT_DIR="$(pwd)"
-CONFIG_PATH="$PROJECT_DIR/LNS/config"
+CONFIG_PATH="$PROJECT_DIR/verl/experimental/agent_loop/config"
 RUN_TS=$(date +%m%d_%H%M)
 
 
-TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/slidevqa_train_6667.parquet}"
-VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/overall_test_crop.parquet}"
+TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/lns_combined_train.parquet}"
+VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/lns_MADQA_val.parquet}"
 
-#TOOL_CONFIG="$CONFIG_PATH/tool_config/search_tool_config.yaml"
-#actor_rollout_ref.rollout.multi_turn.tool_config_path="$TOOL_CONFIG" \
-
+best_ckpt_top_k="${BEST_CKPT_TOP_K:-2}"
 
 async_reward_overrides=()
 if [ "${ASYNC_REWARD:-0}" -eq 1 ]; then
@@ -117,11 +115,11 @@ fi
 python3 -m verl.trainer.main_ppo \
     --config-path="$CONFIG_PATH" \
     --config-name='search_multiturn_grpo' \
-    custom_reward_function.path="$PROJECT_DIR/verl/utils/reward_score/phase1_reward.py" \
+    custom_reward_function.path="$PROJECT_DIR/verl/utils/reward_score/phase2_reward.py" \
     custom_reward_function.name=compute_score \
     algorithm.adv_estimator=grpo \
     data.train_batch_size=$train_batch_size \
-    data.val_batch_size=32 \
+    data.val_batch_size=64 \
     data.max_prompt_length=4096 \
     data.max_response_length=$total_max_response_length \
     data.filter_overlong_prompts=True \
@@ -137,29 +135,36 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.kl_loss_coef=0.001 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=0 \
+    actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean \
+    actor_rollout_ref.actor.clip_ratio=0.2 \
+    actor_rollout_ref.actor.clip_ratio_low=0.2 \
+    actor_rollout_ref.actor.clip_ratio_high=0.2 \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=$log_prob_micro_batch_size_per_gpu \
     actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
     actor_rollout_ref.rollout.name=sglang \
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.6 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.35 \
     actor_rollout_ref.rollout.n=$n_agent \
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=$max_turns \
+    actor_rollout_ref.rollout.multi_turn.phase="phase2" \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=$log_prob_micro_batch_size_per_gpu \
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
+    actor_rollout_ref.rollout.update_weights_bucket_megabytes=128 \
     algorithm.use_kl_in_reward=False \
     trainer.critic_warmup=0 \
-    trainer.val_before_train=False \
+    trainer.val_before_train=True \
     trainer.logger='["console","wandb"]' \
-    trainer.rollout_data_dir=./logs/rollout_data_${RUN_TS} \
-    trainer.validation_data_dir=./logs/val_data_${RUN_TS} \
+    trainer.rollout_data_dir=./logs/new_data/${experiment_name}_rollout_${RUN_TS} \
+    trainer.validation_data_dir=./logs/new_data/${experiment_name}_val_${RUN_TS} \
     trainer.project_name=$project_name \
     trainer.experiment_name=$experiment_name \
     trainer.n_gpus_per_node=$n_gpus \
     trainer.nnodes=1 \
-    trainer.save_freq=100 \
-    trainer.test_freq=50 \
+    trainer.save_freq=10 \
+    trainer.test_freq=10 \
+    trainer.best_ckpt_top_k=$best_ckpt_top_k \
     data.train_files="$TRAIN_DATA" \
     data.val_files="$VAL_DATA"  \
     trainer.total_epochs=1 \
@@ -172,6 +177,6 @@ python3 -m verl.trainer.main_ppo \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_mm_preprocessor_cache=True \
     actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
     retriever.url=$search_url \
-    actor_rollout_ref.rollout.multi_turn.tool_settings.local_image_root=$local_image_root \
+    actor_rollout_ref.rollout.multi_turn.tool_settings.allow_revisit_top_seen_page=$allow_revisit_top_seen_page \
     "${async_reward_overrides[@]}" \
     "$@"

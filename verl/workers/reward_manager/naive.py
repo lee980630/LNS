@@ -93,6 +93,7 @@ class NaiveRewardManager(AbstractRewardManager):
                 "axis1",
                 "axis2",
                 "axis_text",
+                "memory_state",
             ):
                 if key in data_item.non_tensor_batch and key not in extra_info:
                     extra_info[key] = data_item.non_tensor_batch[key]

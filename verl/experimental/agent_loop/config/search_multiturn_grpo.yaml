@@ -24,9 +24,9 @@ actor_rollout_ref:
       max_assistant_turns: 2
       format: qwen
       phase: phase1
-      tool_config_path: LNS/config/tool_config/LNS_tool_config.yaml
+      tool_config_path: verl/tools/LNS/config/LNS_tool_config.yaml
       tool_settings:
-        local_image_root: ./data/img
+        allow_revisit_top_seen_page: true
 
 retriever:
   url: "http://10.32.2.11:8778/search"

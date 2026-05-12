@@ -8,12 +8,13 @@
 **/checkpoints/
 **/outputs/
 **/명령어.txt
+/immigration
+**/lsm_tmp
 # === 2. Data & Logs (Project Specific) ===
 /data/
 /agent_crops/
 /corpus/
 *.jpg
-
 **/logs/
 **/wandb/
 *.jsonl

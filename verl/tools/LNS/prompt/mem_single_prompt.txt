@@ -11,7 +11,7 @@ PLANNING STATE DISCIPLINE:
 The arguments for the `write` tool must be valid JSON with:
 - `query`: the original question.
 - `target`: one unresolved evidence need structured as {"target": "..."}, or an empty object {} when resolved.
-- `source`: null before the target is resolved, or a resolved evidence object structured as {"target": "...", "value": "...", "source": "..."}.
+- `source`: null before the target is resolved, or a resolved evidence object structured as {"target": "...", "value": "..."}.
 
 Required initial `write` arguments schema:
 {
@@ -26,8 +26,7 @@ Required update `write` arguments schema:
   "target": {},
   "source": {
     "target": "resolved evidence need",
-    "value": "observed value",
-    "source": "observed image or crop"
+    "value": "observed value"
   }
 }
 
@@ -85,8 +84,7 @@ The previous bbox observation directly shows "Jensen Huang, Founder and CEO", wh
     "target": {},
     "source": {
       "target": "the person identified as NVIDIA's CEO",
-      "value": "Jensen Huang",
-      "source": "/home/daedongai/DDAI_revised/final_exp/results/crops/example_turn3.jpg"
+      "value": "Jensen Huang"
     }
   }
 }

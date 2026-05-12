@@ -155,6 +155,10 @@ class ActorConfig(BaseConfig):
     kl_loss_type: str = "low_var_kl"
     ppo_epochs: int = 1
     shuffle: bool = False
+    regularization_factor: float = 1.0
+    weight_accumulation_steps: int = 1
+    use_cosine_alignment: bool = False
+    target_layer_ids: Optional[list[int]] = None
     data_loader_seed: int = 1
     checkpoint: CheckpointConfig = field(default_factory=CheckpointConfig)
     optim: OptimizerConfig = field(default_factory=OptimizerConfig)
@@ -196,6 +200,10 @@ class ActorConfig(BaseConfig):
         ]
         if self.loss_agg_mode not in valid_loss_agg_modes:
             raise ValueError(f"Invalid loss_agg_mode: {self.loss_agg_mode}")
+        if self.regularization_factor <= 0:
+            raise ValueError("regularization_factor must be positive.")
+        if self.weight_accumulation_steps <= 0:
+            raise ValueError("weight_accumulation_steps must be positive.")
 
     def validate(self, n_gpus: int, train_batch_size: int, model_config: dict = None):
         """Validate actor configuration with runtime parameters."""

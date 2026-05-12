@@ -19,6 +19,7 @@ Single Process Actor
 
 import logging
 import os
+import re
 
 import torch
 from torch import nn
@@ -389,6 +390,20 @@ class DataParallelPPOActor(BasePPOActor):
             return outputs
 
     def _optimizer_step(self):
+        grad_norm = self._clip_gradients()
+        # if grad_norm is not finite, skip the update
+        if self.scaler is not None:
+            self.scaler.step(self.actor_optimizer)
+            self.scaler.update()
+        else:
+            if not torch.isfinite(grad_norm):
+                print(f"WARN: rank {torch.distributed.get_rank()} grad_norm is not finite: {grad_norm}")
+                self.actor_optimizer.zero_grad()
+            else:
+                self.actor_optimizer.step()
+        return grad_norm
+
+    def _clip_gradients(self):
         assert self.config.grad_clip is not None
         if self.scaler is not None:
             self.scaler.unscale_(self.actor_optimizer)
@@ -402,17 +417,72 @@ class DataParallelPPOActor(BasePPOActor):
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
 
-        # if grad_norm is not finite, skip the update
-        if self.scaler is not None:
-            self.scaler.step(self.actor_optimizer)
-            self.scaler.update()
-        else:
-            if not torch.isfinite(grad_norm):
-                print(f"WARN: rank {torch.distributed.get_rank()} grad_norm is not finite: {grad_norm}")
-                self.actor_optimizer.zero_grad()
-            else:
-                self.actor_optimizer.step()
         return grad_norm
+
+    def _select_policy_training_data(self, data: DataProto) -> DataProto:
+        select_keys = [
+            "responses",
+            "response_mask",
+            "input_ids",
+            "attention_mask",
+            "position_ids",
+            "old_log_probs",
+            "advantages",
+        ]
+        if self.use_prefix_grouper and "prompts" in data.batch.keys():
+            select_keys.append("prompts")
+        if self.config.use_kl_loss:
+            select_keys.append("ref_log_prob")
+        if "rollout_is_weights" in data.batch.keys():
+            select_keys.append("rollout_is_weights")
+        if "rollout_log_probs" in data.batch.keys():
+            select_keys.append("rollout_log_probs")
+
+        has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
+        non_tensor_select_keys = []
+        if has_multi_modal_inputs:
+            non_tensor_select_keys.append("multi_modal_inputs")
+        if self.use_prefix_grouper and "uid" in data.non_tensor_batch.keys():
+            non_tensor_select_keys.append("uid")
+
+        return data.select(batch_keys=select_keys, non_tensor_batch_keys=non_tensor_select_keys)
+
+    @staticmethod
+    def _parameter_matches_target_layers(param_name: str, target_layer_ids: set[int]) -> bool:
+        for token in re.split(r"[._]", param_name):
+            if token.isdigit() and int(token) in target_layer_ids:
+                return True
+        return False
+
+    def _flatten_selected_gradients(
+        self,
+        *,
+        named_parameters: list[tuple[str, nn.Parameter]],
+        target_layer_ids: list[int] | None,
+    ) -> torch.Tensor:
+        target_layer_id_set = set(target_layer_ids) if target_layer_ids else None
+
+        flat_grads: list[torch.Tensor] = []
+        for param_name, param in named_parameters:
+            if not param.requires_grad:
+                continue
+            if target_layer_id_set is not None and not self._parameter_matches_target_layers(
+                param_name, target_layer_id_set
+            ):
+                continue
+            if param.grad is None:
+                continue
+            flat_grads.append(param.grad.detach().float().reshape(-1))
+
+        if not flat_grads:
+            if target_layer_id_set is not None:
+                raise ValueError(
+                    f"No gradients were selected for target_layer_ids={sorted(target_layer_id_set)}. "
+                    "Check the parameter naming scheme and target layer filter."
+                )
+            raise ValueError("No gradients were selected. Check the policy loss path and parameter filter.")
+
+        return torch.cat(flat_grads, dim=0)
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def compute_log_prob(self, data: DataProto, calculate_entropy: bool = False) -> dict[str, torch.Tensor]:
@@ -505,36 +575,7 @@ class DataParallelPPOActor(BasePPOActor):
 
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         pad_token_id = data.meta_info.get("pad_token_id", 0)
-
-        select_keys = [
-            "responses",
-            "response_mask",
-            "input_ids",
-            "attention_mask",
-            "position_ids",
-            "old_log_probs",
-            "advantages",
-        ]
-        if self.use_prefix_grouper and "prompts" in data.batch.keys():
-            select_keys.append("prompts")
-        if self.config.use_kl_loss:
-            select_keys.append("ref_log_prob")
-        # Include pre-computed IS weights if present in batch
-        # Weights are computed centrally in trainer and added to batch when algorithm.rollout_is=True
-        if "rollout_is_weights" in data.batch.keys():
-            select_keys.append("rollout_is_weights")
-        # Include rollout_log_probs for computing rollout_corr metrics in bypass mode
-        if "rollout_log_probs" in data.batch.keys():
-            select_keys.append("rollout_log_probs")
-
-        has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
-        non_tensor_select_keys = []
-        if has_multi_modal_inputs:
-            non_tensor_select_keys.append("multi_modal_inputs")
-        if self.use_prefix_grouper and "uid" in data.non_tensor_batch.keys():
-            non_tensor_select_keys.append("uid")
-
-        data = data.select(batch_keys=select_keys, non_tensor_batch_keys=non_tensor_select_keys)
+        data = self._select_policy_training_data(data)
 
         # Split to make minibatch iterator for updating the actor
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
@@ -667,3 +708,106 @@ class DataParallelPPOActor(BasePPOActor):
                 append_to_dict(metrics, mini_batch_metrics)
         self.actor_optimizer.zero_grad()
         return metrics
+
+    @GPUMemoryLogger(role="dp actor", logger=logger)
+    def compute_gradients(self, data: DataProto) -> torch.Tensor:
+        if self.actor_optimizer is None:
+            raise RuntimeError("compute_gradients is only available on the trainable actor.")
+
+        self.actor_module.train()
+
+        temperature = data.meta_info["temperature"]
+        pad_token_id = data.meta_info.get("pad_token_id", 0)
+        data = self._select_policy_training_data(data)
+
+        mini_batches = data.split(self.config.ppo_mini_batch_size)
+        on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1
+        num_backward_steps = max(1, self.config.ppo_epochs * len(mini_batches))
+
+        self.actor_optimizer.zero_grad()
+
+        for _ in range(self.config.ppo_epochs):
+            for mini_batch in mini_batches:
+                if self.config.use_dynamic_bsz:
+                    max_token_len = self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size
+                    micro_batches, _ = prepare_dynamic_batch(mini_batch, max_token_len=max_token_len)
+                else:
+                    self.gradient_accumulation = (
+                        self.config.ppo_mini_batch_size // self.config.ppo_micro_batch_size_per_gpu
+                    )
+                    micro_batches = mini_batch.split(self.config.ppo_micro_batch_size_per_gpu)
+
+                for micro_batch in micro_batches:
+                    micro_batch = micro_batch.to(get_device_id())
+                    model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch, "pad_token_id": pad_token_id}
+                    response_mask = model_inputs["response_mask"]
+                    advantages = model_inputs["advantages"]
+
+                    entropy_coeff = self.config.entropy_coeff
+                    loss_agg_mode = self.config.loss_agg_mode
+                    calculate_entropy = self.config.calculate_entropy or (entropy_coeff != 0)
+
+                    if self.config.use_dynamic_bsz:
+                        loss_scale_factor = response_mask.shape[0] / self.config.ppo_mini_batch_size
+                    else:
+                        loss_scale_factor = 1 / self.gradient_accumulation
+                    loss_scale_factor /= float(num_backward_steps)
+
+                    outputs = self._forward_micro_batch(
+                        model_inputs, temperature=temperature, calculate_entropy=calculate_entropy
+                    )
+                    log_prob = outputs["log_probs"]
+                    entropy = outputs["entropys"] if calculate_entropy else None
+
+                    if hasattr(self.config, "use_rollout_log_probs") and self.config.use_rollout_log_probs:
+                        old_log_prob = model_inputs["old_log_probs"]
+                    else:
+                        if on_policy:
+                            old_log_prob = log_prob.detach()
+                        else:
+                            old_log_prob = model_inputs["old_log_probs"]
+
+                    loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
+                    rollout_is_weights = model_inputs.get("rollout_is_weights", None)
+                    policy_loss_fn = get_policy_loss_fn(loss_mode)
+                    pg_loss, _ = policy_loss_fn(
+                        old_log_prob=old_log_prob,
+                        log_prob=log_prob,
+                        advantages=advantages,
+                        response_mask=response_mask,
+                        loss_agg_mode=loss_agg_mode,
+                        config=self.config,
+                        rollout_is_weights=rollout_is_weights,
+                    )
+
+                    policy_loss = pg_loss
+                    if calculate_entropy and entropy is not None:
+                        entropy_agg = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        if entropy_coeff != 0:
+                            policy_loss -= entropy_agg * entropy_coeff
+
+                    if self.config.use_kl_loss:
+                        ref_log_prob = model_inputs["ref_log_prob"]
+                        kld = kl_penalty(
+                            logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type
+                        )
+                        kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+                        policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
+
+                    loss = policy_loss * loss_scale_factor
+                    if self.scaler is not None:
+                        self.scaler.scale(loss).backward()
+                    else:
+                        loss.backward()
+
+        grad_norm = self._clip_gradients()
+        if not torch.isfinite(grad_norm):
+            self.actor_optimizer.zero_grad()
+            raise ValueError(f"Actor gradient norm is not finite: {grad_norm}")
+
+        flat_gradients = self._flatten_selected_gradients(
+            named_parameters=list(self.actor_module.named_parameters()),
+            target_layer_ids=self.config.get("target_layer_ids", None),
+        )
+        self.actor_optimizer.zero_grad()
+        return flat_gradients

@@ -28,18 +28,50 @@ Your task is to evaluate the correctness of the generated answer.
 - Be lenient with minor formatting differences (e.g., "$4.5B" vs "4.5 billion dollars")
 
 ## Scoring
-Provide a score from 0.0 to 1.0:
-- 1.0: Semantically equivalent (correct)
-- 0.5-0.9: Partially correct
-- 0.0: Incorrect or unrelated
+Provide a score of 0 or 1:
+- 1: Semantically equivalent (correct)
+- 0: Incorrect, partially correct, or unrelated
+"""
+
+LLM_JUDGE_PROMPT_MULTI = """You are an expert evaluation system for a question answering chatbot.
+
+You are given the following information:
+- the query
+- a generated answer
+- multiple acceptable reference answer variants
+
+Your task is to evaluate the correctness of the generated answer.
+
+## Query
+{query}
+
+## Acceptable Reference Answer Variants
+The generated answer is correct if it semantically covers all items of ANY ONE variant below.
+
+{reference_answer}
+
+## Generated Answer
+{generated_answer}
+
+## Evaluation Guidelines
+- The generated answer is correct if it matches ANY ONE of the variants above
+- Within a variant, all listed items must be semantically covered
+- Consider semantic equivalence, not just exact string match
+- If the core meaning is the same, judge it as correct even if the wording differs
+- Be lenient with minor formatting differences (e.g., "$4.5B" vs "4.5 billion dollars")
+
+## Scoring
+Provide a score of 0 or 1:
+- 1: Semantically covers all items of at least one variant (correct)
+- 0: Incorrect, partially correct, or unrelated
 """
 
 LLM_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
         "score": {
-            "type": "number",
-            "description": "Semantic correctness score from 0.0 (wrong) to 1.0 (correct)",
+            "type": "integer",
+            "description": "Semantic correctness score: 1 (correct) or 0 (incorrect)",
         }
     },
     "required": ["score"],
@@ -118,10 +150,11 @@ def _get_gemini_client():
         return None
 
     genai.configure(api_key=api_key)
-    model_name = os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")
     generation_config = {
         "response_mime_type": "application/json",
         "response_schema": LLM_RESPONSE_SCHEMA,
+        "temperature": 0.0,
     }
     _GEMINI_CLIENT = genai.GenerativeModel(
         model_name=model_name,
@@ -133,10 +166,31 @@ def _get_gemini_client():
 def _parse_llm_score(text: str) -> float:
     try:
         result = json.loads(text)
-        raw_score = result.get("score", 0.0)
-        return max(0.0, min(1.0, float(raw_score)))
+        raw_score = result.get("score", 0)
+        return 1.0 if int(raw_score) == 1 else 0.0
     except Exception:
         return 0.0
+
+
+def _format_ground_truth(ground_truth) -> tuple[str, bool]:
+    """Return (formatted_str, is_multi_variant)."""
+    if not isinstance(ground_truth, list):
+        return str(ground_truth), False
+
+    # list[list[str]]
+    if ground_truth and isinstance(ground_truth[0], list):
+        if len(ground_truth) == 1:
+            items = ground_truth[0]
+            return "\n".join(f"- {item}" for item in items), False
+        lines = []
+        for i, variant in enumerate(ground_truth, 1):
+            lines.append(f"Variant {i}:")
+            lines.extend(f"- {item}" for item in variant)
+            lines.append("")
+        return "\n".join(lines).rstrip(), True
+
+    # list[str]
+    return "\n".join(f"- {item}" for item in ground_truth), False
 
 
 def _extract_answer_from_response(text: str) -> str | None:
@@ -162,16 +216,18 @@ def compute_judge_reward(solution_str: str, ground_truth: str, extra_info: dict 
     judge_parse_ok = None
     judge_response_trunc = None
     client = _get_gemini_client()
-    judge_model = os.environ.get("GEMINI_MODEL", "gemini-3-flash-preview")
+    judge_model = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite-preview")
     judge_api_key_set = bool(os.environ.get("GEMINI_API_KEY"))
 
     if client is None:
         judge_error = "no_client"
     else:
-        prompt = LLM_JUDGE_PROMPT.format(
+        reference_str, is_multi = _format_ground_truth(ground_truth)
+        prompt_template = LLM_JUDGE_PROMPT_MULTI if is_multi else LLM_JUDGE_PROMPT
+        prompt = prompt_template.format(
             query=query,
             generated_answer=generated_answer,
-            reference_answer=ground_truth,
+            reference_answer=reference_str,
         )
         try:
             response = client.generate_content(prompt)
