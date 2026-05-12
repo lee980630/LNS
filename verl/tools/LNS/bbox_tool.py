@@ -16,7 +16,6 @@ class ImageCropper(BaseTool):
         super().__init__(config, tool_schema)
         self.crops_dir = config.get("crops_dir", "./agent_crops")
         os.makedirs(self.crops_dir, exist_ok=True)
-        self.debug_mode = config.get("debug", True)
         logger.info(f"Initialized ImageCropper. Crops will be saved to: {self.crops_dir}")
 
     def _process_image_resolution(self, image: Image.Image) -> Image.Image:
@@ -40,9 +39,6 @@ class ImageCropper(BaseTool):
             image = image.convert('RGB')
         return image
 
-    def _use_static_memory_mode(self) -> bool:
-        return os.getenv("MEMORY_DYNAMIC", "TRUE") == "FALSE"
-
     def _register_bbox_evidence(self, agent_data: Any, crop_path: str, raw_path: str | None) -> str | None:
         if not agent_data or not hasattr(agent_data, "extra_fields"):
             return None
@@ -57,9 +53,7 @@ class ImageCropper(BaseTool):
             "crop_path": os.path.abspath(crop_path),
             "original_path": os.path.abspath(raw_path) if raw_path else "",
         }
-        extra_fields.setdefault("crop_sources", []).append(source_record)
         extra_fields.setdefault("evidence_registry", {})[evidence_id] = source_record
-        extra_fields["latest_source"] = source_record
         return evidence_id
 
     async def execute(self, instance_id: str, parameters: dict[str, Any], **kwargs) -> ToolResponse:
@@ -141,29 +135,18 @@ class ImageCropper(BaseTool):
             cropped_img = raw_image.crop((safe_x1, safe_y1, safe_x2, safe_y2))
             processed_img = self._process_image_resolution(cropped_img)
             
-            # (선택) 디버그 모드일 때만 파일로 저장하고 로그 남김
-            save_path = None
-            if self.debug_mode or self._use_static_memory_mode():
-                # 원본 이미지 이름 추출 (예: "19_3.jpg" -> "19_3")
-                original_name = "unknown"
-                if image_paths:
-                    original_name = os.path.splitext(os.path.basename(image_paths[-1]))[0]
-                save_filename = f"{original_name}_crop_{uuid.uuid4().hex[:8]}.jpg"
-                save_path = os.path.join(self.crops_dir, save_filename)
-                processed_img.save(save_path)
-                logger.debug(f"Saved crop to {save_path} (from {bbox} -> {[safe_x1, safe_y1, safe_x2, safe_y2]})")
+            # Static memory provenance needs a persisted crop path for evidence_id resolution.
+            original_name = "unknown"
+            if image_paths:
+                original_name = os.path.splitext(os.path.basename(image_paths[-1]))[0]
+            save_filename = f"{original_name}_crop_{uuid.uuid4().hex[:8]}.jpg"
+            save_path = os.path.join(self.crops_dir, save_filename)
+            processed_img.save(save_path)
+            logger.debug(f"Saved crop to {save_path} (from {bbox} -> {[safe_x1, safe_y1, safe_x2, safe_y2]})")
 
             evidence_id = None
             if agent_data and hasattr(agent_data, 'extra_fields') and save_path:
-                if self._use_static_memory_mode():
-                    evidence_id = self._register_bbox_evidence(agent_data, save_path, raw_path)
-                else:
-                    source_record = {
-                        "crop_path": os.path.abspath(save_path),
-                        "original_path": os.path.abspath(raw_path) if raw_path else "",
-                    }
-                    agent_data.extra_fields.setdefault("crop_sources", []).append(source_record)
-                    agent_data.extra_fields["latest_source"] = source_record
+                evidence_id = self._register_bbox_evidence(agent_data, save_path, raw_path)
 
             response_text = f"Cropped region {[safe_x1, safe_y1, safe_x2, safe_y2]}"
             if evidence_id:

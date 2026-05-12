@@ -232,7 +232,8 @@ class SearchTool(BaseTool):
             idx = normalized.find("/data/")
             if idx != -1:
                 rel_path = normalized[idx + 1:]  # "data/..."
-                return os.path.normpath(os.path.join(self.project_root, rel_path))
+                resolved = os.path.normpath(os.path.join(self.project_root, rel_path))
+                return self._try_alt_extensions(resolved)
             return image_path
 
         clean_path = str(image_path).replace("\\", "/")
@@ -241,7 +242,19 @@ class SearchTool(BaseTool):
         while clean_path.startswith("./"):
             clean_path = clean_path[2:]
 
-        return os.path.normpath(os.path.join(self.project_root, clean_path))
+        resolved = os.path.normpath(os.path.join(self.project_root, clean_path))
+        return self._try_alt_extensions(resolved)
+
+    def _try_alt_extensions(self, path: str) -> str:
+        if os.path.exists(path):
+            return path
+        stem, ext = os.path.splitext(path)
+        for alt_ext in (".png", ".jpg", ".jpeg"):
+            if alt_ext != ext.lower():
+                alt_path = stem + alt_ext
+                if os.path.exists(alt_path):
+                    return alt_path
+        return path
 
     def _load_local_image(self, final_path: str) -> Image.Image | None:
         if not os.path.exists(final_path):
@@ -251,9 +264,6 @@ class SearchTool(BaseTool):
         except Exception as e:
             logger.warning(f"Failed to load image {final_path}: {e}")
             return None
-
-    def _use_static_memory_mode(self) -> bool:
-        return os.getenv("MEMORY_DYNAMIC", "TRUE") == "FALSE"
 
     def _register_search_evidence(self, agent_data: Any, image_path: str) -> str | None:
         if not agent_data or not hasattr(agent_data, "extra_fields"):
@@ -270,7 +280,6 @@ class SearchTool(BaseTool):
             "crop_path": "",
         }
         extra_fields.setdefault("evidence_registry", {})[evidence_id] = source_record
-        extra_fields["latest_source"] = source_record
         return evidence_id
 
     def _select_result_image(
@@ -378,8 +387,7 @@ class SearchTool(BaseTool):
                 if 'image_paths' not in agent_data.extra_fields:
                     agent_data.extra_fields['image_paths'] = []
                 agent_data.extra_fields['image_paths'].extend(image_paths_found)
-                if self._use_static_memory_mode():
-                    evidence_id = self._register_search_evidence(agent_data, image_paths_found[-1])
+                evidence_id = self._register_search_evidence(agent_data, image_paths_found[-1])
 
             if evidence_id:
                 text_content = f"{text_content}\nevidence_id: {evidence_id}"

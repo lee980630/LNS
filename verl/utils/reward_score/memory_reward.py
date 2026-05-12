@@ -52,12 +52,6 @@ def _iter_source_entries(memory_state: Any) -> list[Any]:
     if not isinstance(memory_state, dict):
         return []
 
-    source_paths = memory_state.get("source_paths")
-    if isinstance(source_paths, list):
-        return source_paths
-    if isinstance(source_paths, dict):
-        return [source_paths]
-
     source = memory_state.get("source")
     if isinstance(source, list):
         return source

@@ -14,23 +14,10 @@ AXIS1_PROMPTS = {
     "entity": "axis1_entity.txt",
 }
 
-AXIS2_PROMPTS = {
-    "single": "axis2_single.txt",
-    "multiple": "axis2_multiple.txt",
-    "comparative": "axis2_comparative.txt",
-}
-
 STATIC_AXIS2_PROMPTS = {
     "single": "static_axis2_single.txt",
     "multiple": "static_axis2_multiple.txt",
     "comparative": "static_axis2_comparative.txt",
-}
-
-MEMORY_PROMPTS = {
-    "": "mem_base_prompt.txt",
-    "single": "mem_single_prompt.txt",
-    "multiple": "mem_multiple_prompt.txt",
-    "comparative": "mem_comparative_prompt.txt",
 }
 
 AXIS_CLASSIFIER_TEMPLATE = """You are a question classifier.
@@ -106,7 +93,7 @@ def normalize_axis1(axis1: Any) -> str:
 
 
 def normalize_axis2(axis2: Any) -> str:
-    return _normalize_axis(axis2, set(AXIS2_PROMPTS))
+    return _normalize_axis(axis2, set(STATIC_AXIS2_PROMPTS))
 
 
 def build_axis_classifier_messages(question: str) -> list[dict[str, str]]:
@@ -151,27 +138,11 @@ def _select_axis1_prompt(axis1: str) -> str:
     return _read_prompt(AXIS1_PROMPTS[axis1])
 
 
-def _select_axis2_prompt(axis2: str) -> str:
-    axis2 = normalize_axis2(axis2)
-    if not axis2:
-        return ""
-    return _read_prompt(AXIS2_PROMPTS[axis2])
-
-
 def _select_static_axis2_prompt(axis2: str) -> str:
     axis2 = normalize_axis2(axis2)
     if not axis2:
         return ""
     return _read_prompt(STATIC_AXIS2_PROMPTS[axis2])
-
-
-def _select_memory_prompt(axis2: str) -> str:
-    axis2 = normalize_axis2(axis2)
-    return _read_prompt(MEMORY_PROMPTS[axis2])
-
-
-def _use_static_memory_mode() -> bool:
-    return os.getenv("MEMORY_DYNAMIC", "TRUE") == "FALSE"
 
 
 def _use_memory_test7_mode() -> bool:
@@ -190,8 +161,6 @@ def _sanitize_memory_state(value: Any) -> Any:
     if isinstance(value, dict):
         sanitized = {}
         for key, item in value.items():
-            if key == "source_paths":
-                continue
             if key in {"original_path", "crop_path"}:
                 continue
             sanitized[key] = _sanitize_memory_state(item)
@@ -223,46 +192,29 @@ def build_lns_messages(
     axis1 = normalize_axis1(axis1)
     axis2 = normalize_axis2(axis2)
 
-    if _use_static_memory_mode():
-        system_prompt = _read_prompt(_static_memory_base_prompt())
-        if _use_memory_test7_mode():
-            system_prompt = system_prompt.replace("{axis1}", _select_axis1_prompt(axis1))
-            initial_memory: dict[str, Any] = {}
-            axis2_guide = _select_static_axis2_prompt(axis2)
-            if axis2_guide:
-                initial_memory["guide"] = axis2_guide
-            if isinstance(memory_state, dict):
-                for k, v in memory_state.items():
-                    if k != "guide":
-                        initial_memory[k] = v
-            memory_state_text = _format_memory_state(initial_memory) if initial_memory else ""
-        else:
-            system_prompt = (
-                system_prompt
-                .replace("{axis1}", _select_axis1_prompt(axis1))
-                .replace("{axis2}", _select_static_axis2_prompt(axis2))
-            )
-            memory_state_text = _format_memory_state(memory_state)
-        if memory_state_text:
-            system_prompt = f"{system_prompt}\n\nCurrent memory state:\n{memory_state_text}"
-        return [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": question},
-        ]
-
-    axis_fragments = "\n\n".join(
-        part for part in [_select_axis1_prompt(axis1), _select_axis2_prompt(axis2)] if part
-    )
-    user_sections = [f"Question:\n{question}"]
-    if axis_fragments:
-        user_sections.append(axis_fragments)
-    user_sections.append(f"Memory:\n{_select_memory_prompt(axis2)}")
-
-    memory_state_text = _format_memory_state(memory_state)
+    system_prompt = _read_prompt(_static_memory_base_prompt())
+    if _use_memory_test7_mode():
+        system_prompt = system_prompt.replace("{axis1}", _select_axis1_prompt(axis1))
+        initial_memory: dict[str, Any] = {}
+        axis2_guide = _select_static_axis2_prompt(axis2)
+        if axis2_guide:
+            initial_memory["guide"] = axis2_guide
+        if isinstance(memory_state, dict):
+            for k, v in memory_state.items():
+                if k != "guide":
+                    initial_memory[k] = v
+        memory_state_text = _format_memory_state(initial_memory) if initial_memory else ""
+    else:
+        system_prompt = (
+            system_prompt
+            .replace("{axis1}", _select_axis1_prompt(axis1))
+            .replace("{axis2}", _select_static_axis2_prompt(axis2))
+        )
+        memory_state_text = _format_memory_state(memory_state)
     if memory_state_text:
-        user_sections.append(f"Memory state:\n{memory_state_text}")
+        system_prompt = f"{system_prompt}\n\nCurrent memory state:\n{memory_state_text}"
 
     return [
-        {"role": "system", "content": _read_prompt("base_prompt.txt")},
-        {"role": "user", "content": "\n\n".join(user_sections)},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": question},
     ]

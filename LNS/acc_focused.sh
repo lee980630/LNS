@@ -42,7 +42,7 @@ sglang_attention_backend="${SGLANG_ATTENTION_BACKEND:-triton}"
 sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 
 #phase 설정
-experiment_name="${EXPERIMENT_NAME:-static_mem-test_gspo_balanced_test7}"
+experiment_name="${EXPERIMENT_NAME:-acc-focused}"
 project_name='new_dataset_LNS'
 # 모델 경로 (필요 시 환경변수/override로 변경)
 model_path="Qwen/Qwen3-VL-8B-Instruct"
@@ -52,8 +52,6 @@ export REWARD_W_FORMAT="${REWARD_W_FORMAT:-0.1}"
 export REWARD_W_JUDGE="${REWARD_W_JUDGE:-0.5}"
 export REWARD_W_NDCG="${REWARD_W_NDCG:-0.2}"
 export REWARD_W_MEMORY="${REWARD_W_MEMORY:-0.2}"
-#dynamic vs static memeory
-export MEMORY_DYNAMIC="${MEMORY_DYNAMIC:-FALSE}"
 
 # 배치 크기 설정
 # - train_batch_size: 원본 프롬프트 수
@@ -99,21 +97,14 @@ PROJECT_DIR="$(pwd)"
 CONFIG_PATH="$PROJECT_DIR/verl/experimental/agent_loop/config"
 RUN_TS=$(date +%m%d_%H%M)
 
-default_tool_config_path="$PROJECT_DIR/verl/tools/LNS/config/LNS_tool_config.yaml"
-static_mem_tool_config_path="${STATIC_MEM_TOOL_CONFIG_PATH:-$PROJECT_DIR/verl/tools/LNS/config/LNS_tool_config_static_mem.yaml}"
-tool_config_path="$default_tool_config_path"
-#static memory base promt choice
-export LNS_STATIC_MEM_BASE_PROMPT="${LNS_STATIC_MEM_BASE_PROMPT:-$PROJECT_DIR/verl/tools/LNS/prompt/static_mem_prompt_base_test4.txt}"
-
-#dynamic vs static
-if [ "$MEMORY_DYNAMIC" = "FALSE" ]; then
-    tool_config_path="$static_mem_tool_config_path"
-fi
+#base promt choice
+export LNS_STATIC_MEM_BASE_PROMPT="${LNS_STATIC_MEM_BASE_PROMPT:-$PROJECT_DIR/verl/tools/LNS/prompt/static_mem_prompt_base.txt}"
 
 
 TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/lns_rag_mixed_train.parquet}"
 VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/lns_MADQA_val.parquet}"
 
+# checkpoint 저장
 best_ckpt_top_k="${BEST_CKPT_TOP_K:-2}"
 
 async_reward_overrides=()
@@ -188,7 +179,6 @@ python3 -m verl.trainer.main_ppo \
     +actor_rollout_ref.rollout.engine_kwargs.sglang.mm_attention_backend=$sglang_mm_attention_backend \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_mm_preprocessor_cache=True \
     actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
-    actor_rollout_ref.rollout.multi_turn.tool_config_path="$tool_config_path" \
     retriever.url=$search_url \
     actor_rollout_ref.rollout.multi_turn.tool_settings.allow_revisit_top_seen_page=$allow_revisit_top_seen_page \
     "${async_reward_overrides[@]}" \

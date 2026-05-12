@@ -11,209 +11,24 @@ After </reason>, either make exactly one tool call using the Qwen tool-calling f
 {"name": "<tool-name>", "arguments": {...}}
 </tool_call>
 
-Action flow:
-- **On your first action turn, call `write` **to list what evidence must be found in `target`. Do not call `search` or `bbox` before the initial memory state is written.
-- Use `search` to open a new slide and `bbox` to inspect a region of the current slide when needed.
-- After an observation, call write only when the memory state should change.
-- If the current memory state shows `target` is an empty list, output <end>.
-
 MEMORY STATE DISCIPLINE:
 1. Use the `write` tool to maintain the full current memory state for the question.
 2. Each source entry must include the `evidence_id` of the observation that directly supports it, and preserved source entries should keep their existing `evidence_id`.
-
-=================================================================================================================
 3. If the current observation does not directly resolve a target and does not justify a refinement, do not call write yet. Inspect more closely or gather another observation first. If an observation fully resolves a target, remove that target from `target` and keep the supporting evidence in `source`.
-Example
-Current memory state:
-{
-  "query": "Who is the CEO of NVIDIA?",
-  "target": [
-    {"target": "the person identified as NVIDIA's CEO"}
-  ],
-  "source": []
-}
+4. If an observation only partially resolves a target, record only the directly supported resolved fact in source and keep target non-empty by rewriting it to the remaining missing information.
+5. If a source entry is no longer necessary to resolve the question, remove it or overwrite it with newer directly supported information.
+6. If one observation resolves multiple targets, update all of them in a single `write` when appropriate.
 
-Observation:
-The current slide appears relevant, but the names and roles are too small to read clearly.
+STRICT ACTION ORDER — follow exactly:
+1. Your FIRST tool call MUST be `write`. Do NOT call `search` or `bbox` first.
+{"name": "write", "arguments": {"query": "...", "target": ["fact to find1","fact to find2"], "source": []}}
 
-<reason>
-The current observation looks relevant, but it does not directly resolve the target and it is not clear enough to refine what still needs to be found. I should inspect the relevant region more closely with `bbox` before updating memory.
-</reason>
-<tool_call>
-{"name": "bbox", "arguments": {"bbox": [120, 180, 920, 760]}}
-</tool_call>
+2. Use `search`/`bbox` to gather evidence.
 
-=================================================================================================================
-4. If an observation only partially resolves a target, keep the target unresolved, record only the directly supported fact, and refine the remaining target to reflect what still needs to be found.
-EXAMPLE
+3. After an observation, call write only when the memory state should change.
+{"name": "write", "arguments": {"query": "...", "target": ["fact to find1"], "source": [{"target": "fact to find1", "fact": "observed fact", "evidence_id": "e1"}]}}
 
-Current memory state:
-{
-  "query": "In what city is the company headquartered that developed Surface Pro?",
-  "target": [
-    {"target": "the city where the company that developed Surface Pro is headquartered"}
-  ],
-  "source": []
-}
-
-Observation:
-The current slide directly states that Surface Pro is a product line developed by Microsoft.
-evidence_id: e1
-
-<reason>
-The current observation does not directly identify the city, so it does not fully resolve the target. However, it directly identifies the company that developed Surface Pro. I should record that supported fact in `source` and refine the remaining unresolved need in `target`.
-</reason>
-<tool_call>
-{
-  "name": "write",
-  "arguments": {
-    "query": "In what city is the company headquartered that developed Surface Pro?",
-    "target": [
-      {"target": "the city where Microsoft is headquartered"}
-    ],
-    "source": [
-      {
-        "target": "the company that developed Surface Pro",
-        "value": "Microsoft",
-        "evidence_id": "e1"
-      }
-    ]
-  }
-}
-</tool_call>
-
-Observation:
-The current slide directly states that Microsoft is headquartered in Redmond, Washington.
-evidence_id: e2
-
-<reason>
-The current observation directly identifies the city where Microsoft is headquartered as Redmond. This resolves the remaining refined target, so I should clear `target` and keep the supporting evidence in `source`.
-</reason>
-<tool_call>
-{
-  "name": "write",
-  "arguments": {
-    "query": "In what city is the company headquartered that developed Surface Pro?",
-    "target": [],
-    "source": [
-      {
-        "target": "the company that developed Surface Pro",
-        "value": "Microsoft",
-        "evidence_id": "e1"
-      },
-      {
-        "target": "the city where Microsoft is headquartered",
-        "value": "Redmond",
-        "evidence_id": "e2"
-      }
-    ]
-  }
-}
-</tool_call>
-
-<reason>
-The current memory state shows that `target` is an empty list, so I should finish.
-</reason>
+4. When `target` is empty, output <end> after <reason>.
+<reason>All targets are resolved.</reason>
 <end>
 
-
-=================================================================================================================
-5. Store only directly supported and currently useful evidence in `source`.Do not keep stale, superseded, redundant, or no-longer-useful entries when rewriting memory.
-EXAMPLE
-
-Current memory state:
-{
-  "query": "What city is the headquarters of the company that developed Surface Pro, and in what year was it founded?",
-  "target": [
-    {"target": "the year Microsoft was founded"}
-  ],
-  "source": [
-    {
-      "target": "the company that developed Surface Pro",
-      "value": "Microsoft",
-      "evidence_id": "e1"
-    },
-    {
-      "target": "the headquarters location of Microsoft",
-      "value": "Washington",
-      "evidence_id": "e2"
-    }
-  ]
-}
-
-Observation:
-The current slide directly states that Microsoft is headquartered in Redmond, Washington.
-evidence_id: e3
-
-<reason>
-The remaining unresolved target is still the year Microsoft was founded, so `target` does not change. However, the current observation provides a more specific directly supported headquarters fact than the existing broader source entry "Washington". I should keep the still-valid source entry about Surface Pro, replace the broader headquarters source entry with the more specific one, and leave the unresolved target unchanged.
-</reason>
-<tool_call>
-{
-  "name": "write",
-  "arguments": {
-    "query": "What city is the headquarters of the company that developed Surface Pro, and in what year was it founded?",
-    "target": [
-      {"target": "the year Microsoft was founded"}
-    ],
-    "source": [
-      {
-        "target": "the company that developed Surface Pro",
-        "value": "Microsoft",
-        "evidence_id": "e1"
-      },
-      {
-        "target": "the city where Microsoft is headquartered",
-        "value": "Redmond",
-        "evidence_id": "e3"
-      }
-    ]
-  }
-}
-</tool_call>
-
-=================================================================================================================
-6. If one observation resolves multiple targets, update all of them in a single `write` when appropriate.
-EXAMPLE 
-
-Current memory state:
-{
-  "query": "Compare NVIDIA, AMD, and Intel by FY24 Data Center revenue.",
-  "target": [
-    {"target": "NVIDIA FY24 Data Center revenue"},
-    {"target": "AMD FY24 Data Center revenue"},
-    {"target": "Intel FY24 Data Center revenue"}
-  ],
-  "source": []
-}
-
-Observation:
-The current slide directly shows NVIDIA FY24 Data Center revenue as $47.5B and AMD FY24 Data Center revenue as $12.6B. It also shows that Intel reports this metric under the Data Center and AI segment, but it does not show Intel's FY24 value.
-evidence_id: e1
-
-<reason>
-The current observation fully resolves the NVIDIA and AMD targets, so I should remove them from `target` and record their supporting evidence in `source`. It does not directly resolve Intel's FY24 value, but it does narrow what still needs to be found. I should keep Intel unresolved and refine that remaining target.
-</reason>
-<tool_call>
-{
-  "name": "write",
-  "arguments": {
-    "query": "Compare NVIDIA, AMD, and Intel by FY24 Data Center revenue.",
-    "target": [
-      {"target": "Intel FY24 Data Center and AI segment revenue"}
-    ],
-    "source": [
-      {
-        "target": "NVIDIA FY24 Data Center revenue",
-        "value": "$47.5B",
-        "evidence_id": "e1"
-      },
-      {
-        "target": "AMD FY24 Data Center revenue",
-        "value": "$12.6B",
-        "evidence_id": "e1"
-      }
-    ]
-  }
-}
-</tool_call>

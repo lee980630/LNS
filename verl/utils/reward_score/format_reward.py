@@ -1,11 +1,9 @@
 import json
-import os
 import re
 from typing import Any
 
 
 _VALID_TOOL_NAMES = {"search", "bbox", "write"}
-_VALID_AXIS2 = {"single", "multiple", "comparative"}
 _ASSISTANT_TURN_RE = re.compile(r"<\|im_start\|>assistant(.*?)<\|im_end\|>", re.DOTALL)
 _FALLBACK_TURN_RE = re.compile(
     r"(<reason>.*?</reason>\s*(?:<tool_call>.*?</tool_call>|<end>)|<answer>.*?</answer>)",
@@ -29,11 +27,6 @@ def _extract_assistant_turns(solution_str: str) -> list[str]:
 
     cleaned = solution_str.strip()
     return [cleaned] if cleaned else []
-
-
-def _normalize_axis2(axis2: Any) -> str:
-    axis = str(axis2 or "").strip().lower()
-    return axis if axis in _VALID_AXIS2 else ""
 
 
 def _has_value(value: Any) -> bool:
@@ -80,77 +73,6 @@ def _validate_pending_target_list(value: Any, path: str = "write.target") -> tup
     return True, None
 
 
-def _validate_pending_target_groups(value: Any, path: str = "write.target_groups") -> tuple[bool, str | None]:
-    if not isinstance(value, list):
-        return False, f"{path} must be a list"
-    for idx, item in enumerate(value):
-        if not isinstance(item, dict):
-            return False, f"{path}[{idx}] must be an object"
-        ok, reason = _validate_required_fields(item, ("entity",), f"{path}[{idx}]")
-        if not ok:
-            return False, reason
-    return True, None
-
-
-def _validate_single_write(arguments: dict[str, Any]) -> tuple[bool, str | None, bool]:
-    target = arguments.get("target")
-    if not isinstance(target, dict):
-        return False, "write.target must be an object", False
-    if target:
-        ok, reason = _validate_required_fields(target, ("target",), "write.target")
-        if not ok:
-            return False, reason, False
-
-    if "source" not in arguments:
-        return False, "write.source is missing", False
-    source = arguments.get("source")
-    if source is not None:
-        ok, reason = _validate_source_object(source, ("target", "value"), "write.source")
-        if not ok:
-            return False, reason, False
-
-    return True, None, target == {}
-
-
-def _validate_list_write(arguments: dict[str, Any]) -> tuple[bool, str | None, bool]:
-    target = arguments.get("target")
-    ok, reason = _validate_pending_target_list(target)
-    if not ok:
-        return False, reason, False
-
-    ok, reason = _validate_source_list(arguments.get("source"), ("target", "value"))
-    if not ok:
-        return False, reason, False
-
-    return True, None, target == []
-
-
-def _validate_comparative_write(arguments: dict[str, Any]) -> tuple[bool, str | None, bool]:
-    target_groups = arguments.get("target_groups")
-    ok, reason = _validate_pending_target_groups(target_groups)
-    if not ok:
-        return False, reason, False
-
-    ok, reason = _validate_source_list(arguments.get("source"), ("entity", "value"))
-    if not ok:
-        return False, reason, False
-
-    return True, None, target_groups == []
-
-
-def _validate_legacy_write_arguments(arguments: dict[str, Any], axis2: Any) -> tuple[bool, str | None, bool]:
-    query = arguments.get("query")
-    if not isinstance(query, str) or not query.strip():
-        return False, "write.query must be a non-empty string", False
-
-    axis = _normalize_axis2(axis2)
-    if axis == "comparative":
-        return _validate_comparative_write(arguments)
-    if axis == "single":
-        return _validate_single_write(arguments)
-    return _validate_list_write(arguments)
-
-
 def _validate_static_write_arguments(arguments: dict[str, Any]) -> tuple[bool, str | None, bool]:
     query = arguments.get("query")
     if not isinstance(query, str) or not query.strip():
@@ -167,11 +89,7 @@ def _validate_static_write_arguments(arguments: dict[str, Any]) -> tuple[bool, s
     return True, None, arguments.get("target") == []
 
 
-def _use_static_memory_mode() -> bool:
-    return os.getenv("MEMORY_DYNAMIC", "TRUE") == "FALSE"
-
-
-def _validate_tool_call(raw_tool_call: str, extra_info: dict) -> tuple[bool, str | None, str | None, bool]:
+def _validate_tool_call(raw_tool_call: str, _extra_info: dict) -> tuple[bool, str | None, str | None, bool]:
     try:
         parsed_tool_call = json.loads(raw_tool_call)
     except json.JSONDecodeError:
@@ -201,10 +119,7 @@ def _validate_tool_call(raw_tool_call: str, extra_info: dict) -> tuple[bool, str
         if not all(isinstance(coord, (int, float)) for coord in bbox):
             return False, "bbox.bbox contains non-number values", tool_name, False
     elif tool_name == "write":
-        if _use_static_memory_mode():
-            ok, reason, is_complete = _validate_static_write_arguments(arguments)
-        else:
-            ok, reason, is_complete = _validate_legacy_write_arguments(arguments, extra_info.get("axis2"))
+        ok, reason, is_complete = _validate_static_write_arguments(arguments)
         if not ok:
             return False, reason, tool_name, False
         return True, None, tool_name, is_complete

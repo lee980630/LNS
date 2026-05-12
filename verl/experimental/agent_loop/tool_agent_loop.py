@@ -243,8 +243,6 @@ class AgentData:
             "axis2_guide": "",
             "axis_text": "",
             "memory_state": None,
-            "latest_source": None,
-            "crop_sources": [],
             "frozen_generator_image_paths": [],
             "data_source": None,
             "next_evidence_id": 1,
@@ -389,12 +387,6 @@ class ToolAgentLoop(AgentLoopBase):
         memory_state = agent_data.extra_fields.get("memory_state") if agent_data.extra_fields else None
         if not isinstance(memory_state, dict):
             return []
-
-        source_paths = memory_state.get("source_paths")
-        if isinstance(source_paths, list):
-            return source_paths
-        if isinstance(source_paths, dict):
-            return [source_paths]
 
         source = memory_state.get("source")
         if isinstance(source, list):

@@ -52,7 +52,6 @@ export REWARD_W_FORMAT="${REWARD_W_FORMAT:-0.25}"
 export REWARD_W_JUDGE="${REWARD_W_JUDGE:-0.25}"
 export REWARD_W_NDCG="${REWARD_W_NDCG:-0.25}"
 export REWARD_W_MEMORY="${REWARD_W_MEMORY:-0.25}"
-export MEMORY_DYNAMIC="${MEMORY_DYNAMIC:-FALSE}"
 
 # 배치 크기 설정
 # - train_batch_size: 원본 프롬프트 수
@@ -97,16 +96,6 @@ ulimit -n 65535
 PROJECT_DIR="$(pwd)"
 CONFIG_PATH="$PROJECT_DIR/verl/experimental/agent_loop/config"
 RUN_TS=$(date +%m%d_%H%M)
-
-default_tool_config_path="$PROJECT_DIR/verl/tools/LNS/config/LNS_tool_config.yaml"
-static_mem_tool_config_path="${STATIC_MEM_TOOL_CONFIG_PATH:-$PROJECT_DIR/verl/tools/LNS/config/LNS_tool_config_static_mem.yaml}"
-tool_config_path="$default_tool_config_path"
-
-#Static vs dynamic memeory
-if [ "$MEMORY_DYNAMIC" = "FALSE" ]; then
-    tool_config_path="$static_mem_tool_config_path"
-fi
-
 
 TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/lns_combined_train.parquet}"
 VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/lns_MADQA_val.parquet}"
@@ -186,7 +175,6 @@ python3 -m verl.trainer.main_ppo \
     +actor_rollout_ref.rollout.engine_kwargs.sglang.mm_attention_backend=$sglang_mm_attention_backend \
     +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_mm_preprocessor_cache=True \
     actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
-    actor_rollout_ref.rollout.multi_turn.tool_config_path="$tool_config_path" \
     retriever.url=$search_url \
     actor_rollout_ref.rollout.multi_turn.tool_settings.allow_revisit_top_seen_page=$allow_revisit_top_seen_page \
     "${async_reward_overrides[@]}" \
