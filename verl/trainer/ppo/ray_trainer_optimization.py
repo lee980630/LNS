@@ -57,7 +57,10 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
         )
         self.regularization_factor = self._load_regularization_factor()
         self.weight_accumulation_steps = self._load_weight_accumulation_steps()
+        self.alignment_compute_steps = self._load_alignment_compute_steps()
         self.use_cosine_alignment = self._load_use_cosine_alignment()
+        self.use_format_hard_gating = self._load_use_format_hard_gating()
+        self.min_valid_ratio = self._load_min_valid_ratio()
         self.reward_weights = self._init_reward_weights(
             len(self.reward_names),
             self._load_initial_weights(),
@@ -66,6 +69,7 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
         )
         self.scores_buffer = torch.zeros_like(self.reward_weights)
         self.accumulation_steps = 0
+        self.alignment_step_counter = 0
         self._weight_history_path: str | None = None
         self._plot_path = self._init_plot_path()
 
@@ -211,6 +215,24 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
         if weight_accumulation_steps <= 0:
             raise ValueError("actor_rollout_ref.actor.weight_accumulation_steps must be positive.")
         return weight_accumulation_steps
+
+    def _load_alignment_compute_steps(self) -> int:
+        actor_cfg = self.config.actor_rollout_ref.actor
+        alignment_compute_steps = int(actor_cfg.get("alignment_compute_steps", 1))
+        if alignment_compute_steps <= 0:
+            raise ValueError("actor_rollout_ref.actor.alignment_compute_steps must be positive.")
+        return alignment_compute_steps
+
+    def _load_use_format_hard_gating(self) -> bool:
+        reward_cfg = self.config.get("custom_reward_function", {})
+        return self._coerce_bool(reward_cfg.get("use_format_hard_gating", False))
+
+    def _load_min_valid_ratio(self) -> float:
+        reward_cfg = self.config.get("custom_reward_function", {})
+        val = float(reward_cfg.get("min_valid_ratio", 0.3))
+        if not 0.0 <= val <= 1.0:
+            raise ValueError("custom_reward_function.min_valid_ratio must be in [0.0, 1.0].")
+        return val
 
     def _load_use_cosine_alignment(self) -> bool:
         actor_cfg = self.config.actor_rollout_ref.actor
@@ -564,6 +586,7 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
                 "reward_weights": self.reward_weights.detach().cpu(),
                 "scores_buffer": self.scores_buffer.detach().cpu(),
                 "accumulation_steps": int(self.accumulation_steps),
+                "alignment_step_counter": int(self.alignment_step_counter),
                 "weight_history_filename": os.path.basename(self._get_weight_history_path()),
             },
             reward_state_path,
@@ -585,6 +608,7 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
         reward_weights = state.get("reward_weights", None)
         scores_buffer = state.get("scores_buffer", None)
         accumulation_steps = state.get("accumulation_steps", None)
+        alignment_step_counter = state.get("alignment_step_counter", None)
         weight_history_filename = state.get("weight_history_filename", None)
 
         if reward_weights is not None:
@@ -593,6 +617,8 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
             self.scores_buffer = scores_buffer.float().cpu()
         if accumulation_steps is not None:
             self.accumulation_steps = int(accumulation_steps)
+        if alignment_step_counter is not None:
+            self.alignment_step_counter = int(alignment_step_counter)
         if weight_history_filename:
             self._weight_history_path = os.path.join(self._get_weight_history_dir(), str(weight_history_filename))
 
@@ -612,10 +638,70 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
             raise ValueError("Actor worker did not return `flat_gradients`.")
         return output.batch["flat_gradients"].reshape(-1).float().cpu()
 
+    def _get_format_mask(self, reward_dict: RewardDict) -> torch.Tensor | None:
+        """Returns a [batch_size] bool tensor: True where format passed. None if hard gating is off."""
+        if not self.use_format_hard_gating:
+            return None
+        format_tensor = reward_dict.get("reward_tensor_format_score", None)
+        if format_tensor is None:
+            return None
+        return format_tensor.sum(dim=-1) != 0
+
+    def _apply_format_mask_to_final_reward(
+        self, final_reward: torch.Tensor, format_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Zeros out final_reward for format-failing samples."""
+        return final_reward * format_mask.float().to(final_reward.device).unsqueeze(-1)
+
+    def _apply_format_mask_to_reward_dict(
+        self, reward_dict: RewardDict, format_mask: torch.Tensor
+    ) -> RewardDict:
+        """Zeros out all individual reward tensors for format-failing samples."""
+        mask = format_mask.float()
+        masked = {}
+        for key, tensor in reward_dict.items():
+            if key.startswith("reward_tensor_"):
+                masked[key] = tensor * mask.to(tensor.device).unsqueeze(-1)
+            else:
+                masked[key] = tensor
+        return masked
+
     def run_reweight_stage(self, batch: DataProto, reward_dict: RewardDict | None = None) -> DynamicWeightOutput:
         reward_dict = self._compute_reward_dict(batch) if reward_dict is None else reward_dict
         self._validate_reward_dict(reward_dict, self.reward_names)
 
+        self.alignment_step_counter += 1
+
+        format_mask = self._get_format_mask(reward_dict)
+
+        def _make_fast_return(reward_dict, format_mask):
+            final_reward = self._aggregate_rewards(reward_dict, self.reward_names, self.reward_weights)
+            if format_mask is not None:
+                final_reward = self._apply_format_mask_to_final_reward(final_reward, format_mask)
+            return DynamicWeightOutput(
+                reward_dict=reward_dict,
+                flat_grads={},
+                alignment_matrix=torch.zeros(len(self.reward_names), len(self.reward_names)),
+                raw_scores=torch.zeros(len(self.reward_names)),
+                averaged_scores=None,
+                updated_weights=self.reward_weights.clone(),
+                final_reward=final_reward,
+                weight_updated=False,
+            )
+
+        # Fast path: skip on non-alignment steps
+        if self.alignment_step_counter % self.alignment_compute_steps != 0:
+            return _make_fast_return(reward_dict, format_mask)
+
+        # Hard gating: skip alignment if valid_ratio < min_valid_ratio
+        if format_mask is not None:
+            valid_ratio = format_mask.float().mean().item()
+            if valid_ratio < self.min_valid_ratio:
+                return _make_fast_return(reward_dict, format_mask)
+            # Mask individual reward tensors so format-failing samples don't affect alignment
+            reward_dict = self._apply_format_mask_to_reward_dict(reward_dict, format_mask)
+
+        # Slow path: full gradient computation for alignment
         flat_grads: dict[str, torch.Tensor] = {}
         for reward_name in self.reward_names:
             reward_batch = deepcopy(batch)
@@ -642,11 +728,12 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
         weight_updated = False
         if self.accumulation_steps % self.weight_accumulation_steps == 0:
             averaged_scores = self.scores_buffer / float(self.weight_accumulation_steps)
+            effective_regularization = self.regularization_factor / float(self.alignment_compute_steps)
             self.reward_weights = self._update_reward_weights(
                 self.reward_weights,
                 averaged_scores,
                 lr_t=self._get_current_actor_lr(),
-                regularization_factor=self.regularization_factor,
+                regularization_factor=effective_regularization,
             )
             self.scores_buffer.zero_()
             weight_updated = True
@@ -656,6 +743,8 @@ class OptimalRayPPOTrainer(RayPPOTrainer):
             self.reward_names,
             self.reward_weights,
         )
+        if format_mask is not None:
+            final_reward = self._apply_format_mask_to_final_reward(final_reward, format_mask)
 
         return DynamicWeightOutput(
             reward_dict=reward_dict,

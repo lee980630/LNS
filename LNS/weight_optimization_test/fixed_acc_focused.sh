@@ -42,16 +42,16 @@ sglang_attention_backend="${SGLANG_ATTENTION_BACKEND:-triton}"
 sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 
 #phase 설정
-experiment_name="${EXPERIMENT_NAME:-acc-focused}"
-project_name='new_dataset_LNS'
+experiment_name="${EXPERIMENT_NAME:-data_fixed_acc-focused}"
+project_name='LNS_weight_optimization'
 # 모델 경로 (필요 시 환경변수/override로 변경)
 model_path="Qwen/Qwen3-VL-8B-Instruct"
 
 # Reward 가중치 (환경변수로 오버라이드 가능)
 export REWARD_W_FORMAT="${REWARD_W_FORMAT:-0.1}"
-export REWARD_W_JUDGE="${REWARD_W_JUDGE:-0.5}"
-export REWARD_W_NDCG="${REWARD_W_NDCG:-0.2}"
-export REWARD_W_MEMORY="${REWARD_W_MEMORY:-0.2}"
+export REWARD_W_JUDGE="${REWARD_W_JUDGE:-0.7}"
+export REWARD_W_NDCG="${REWARD_W_NDCG:-0.1}"
+export REWARD_W_MEMORY="${REWARD_W_MEMORY:-0.1}"
 
 # 배치 크기 설정
 # - train_batch_size: 원본 프롬프트 수
@@ -60,7 +60,7 @@ train_batch_size=64
 ppo_mini_batch_size=16
 ppo_micro_batch_size_per_gpu=8
 log_prob_micro_batch_size_per_gpu=8
-n_agent=8
+n_agent=4
 
 # 기타 설정
 tensor_model_parallel_size=1
@@ -98,10 +98,10 @@ CONFIG_PATH="$PROJECT_DIR/verl/experimental/agent_loop/config"
 RUN_TS=$(date +%m%d_%H%M)
 
 #base promt choice
-export LNS_STATIC_MEM_BASE_PROMPT="${LNS_STATIC_MEM_BASE_PROMPT:-$PROJECT_DIR/verl/tools/LNS/prompt/static_mem_prompt_base.txt}"
+export LNS_STATIC_MEM_BASE_PROMPT="${LNS_STATIC_MEM_BASE_PROMPT:-$PROJECT_DIR/verl/tools/LNS/prompt/static_mem_prompt_base_test5.txt}"
 
-
-TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/lns_rag_mixed_train.parquet}"
+#데이터 설정
+TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/lns_VDR_hotpot.parquet}"
 VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/lns_MADQA_val.parquet}"
 
 # checkpoint 저장
@@ -148,7 +148,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=$log_prob_micro_batch_size_per_gpu \
     actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
     actor_rollout_ref.rollout.name=sglang \
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.35 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.7 \
     actor_rollout_ref.rollout.n=$n_agent \
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=$max_turns \
     actor_rollout_ref.rollout.multi_turn.phase="phase2" \
@@ -157,16 +157,16 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.update_weights_bucket_megabytes=128 \
     algorithm.use_kl_in_reward=False \
     trainer.critic_warmup=0 \
-    trainer.val_before_train=True \
+    trainer.val_before_train=False \
     trainer.logger='["console","wandb"]' \
-    trainer.rollout_data_dir=./logs/${experiment_name}_rollout_${RUN_TS} \
-    trainer.validation_data_dir=./logs/${experiment_name}_val_${RUN_TS} \
+    trainer.rollout_data_dir=./logs/dynamic_weight_test/${experiment_name}_rollout_${RUN_TS} \
+    trainer.validation_data_dir=./logs/dynamic_weight_test/${experiment_name}_val_${RUN_TS} \
     trainer.project_name=$project_name \
     trainer.experiment_name=$experiment_name \
     trainer.n_gpus_per_node=$n_gpus \
     trainer.nnodes=1 \
     trainer.save_freq=10 \
-    trainer.test_freq=10 \
+    trainer.test_freq=100 \
     trainer.best_ckpt_top_k=$best_ckpt_top_k \
     data.train_files="$TRAIN_DATA" \
     data.val_files="$VAL_DATA"  \

@@ -10,6 +10,9 @@
 **/명령어.txt
 /immigration
 **/lsm_tmp
+AGENTS.md
+CLAUDE.md
+**/dynamic_weight/
 # === 2. Data & Logs (Project Specific) ===
 /data/
 /agent_crops/
@@ -88,3 +91,10 @@ core                # System core dumps
 .cache/torch/       # PyTorch model hub cache
 .cache/huggingface/ # Huggingface datasets/models cache
 pip-log.txt         # Pip install logs
+
+# === 11. HuggingFace Upload Bundles & AI Tool Configs ===
+.hf_upload_bundle/
+.hf_upload_portable_bundle/
+.portable_bundles/
+.portable_bundles_v2/
+.gemini/

@@ -157,6 +157,7 @@ class ActorConfig(BaseConfig):
     shuffle: bool = False
     regularization_factor: float = 1.0
     weight_accumulation_steps: int = 1
+    alignment_compute_steps: int = 1
     use_cosine_alignment: bool = False
     target_layer_ids: Optional[list[int]] = None
     data_loader_seed: int = 1
@@ -204,6 +205,8 @@ class ActorConfig(BaseConfig):
             raise ValueError("regularization_factor must be positive.")
         if self.weight_accumulation_steps <= 0:
             raise ValueError("weight_accumulation_steps must be positive.")
+        if self.alignment_compute_steps <= 0:
+            raise ValueError("alignment_compute_steps must be positive.")
 
     def validate(self, n_gpus: int, train_batch_size: int, model_config: dict = None):
         """Validate actor configuration with runtime parameters."""

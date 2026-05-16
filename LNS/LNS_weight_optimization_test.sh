@@ -41,7 +41,8 @@ sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 # =============================================================================
 # 2. 실험 설정
 # =============================================================================
-project_name='LNS'
+experiment_name="${EXPERIMENT_NAME:-weight_optimization_test1}"
+project_name='new_dataset_LNS'
 model_path="${MODEL_PATH:-Qwen/Qwen3-VL-8B-Instruct}"
 
 # 초기 reward 가중치
@@ -50,28 +51,36 @@ export REWARD_W_JUDGE="${REWARD_W_JUDGE:-0.25}"
 export REWARD_W_NDCG="${REWARD_W_NDCG:-0.25}"
 export REWARD_W_MEMORY="${REWARD_W_MEMORY:-0.25}"
 
-initial_weights="[${REWARD_W_FORMAT},${REWARD_W_JUDGE},${REWARD_W_NDCG},${REWARD_W_MEMORY}]"
+# [수정 의도] 현재 코드에서 소비되지 않는 use_self_alignment_term 설정을 제거해 스크립트와 실제 동작을 일치시킴
+#weight optimization
+initial_weights="[${REWARD_W_FORMAT},${REWARD_W_JUDGE},${REWARD_W_NDCG},${REWARD_W_MEMORY}]" #시작 가중치
 reward_names="${REWARD_NAMES:-['format_score','judge_score','ndcg','memory_reward']}"
-alignment_reward_names="${ALIGNMENT_REWARD_NAMES:-['judge_score','memory_reward']}"
-use_self_alignment_term="${USE_SELF_ALIGNMENT_TERM:-True}"
-weight_accumulation_steps="${WEIGHT_ACCUMULATION_STEPS:-1}"
+alignment_reward_names="${ALIGNMENT_REWARD_NAMES:-['judge_score','ndcg']}"
+weight_accumulation_steps="${WEIGHT_ACCUMULATION_STEPS:-2}" #alignment를 몇 번 계산한 후 가중치를 업데이트할지(평균내서 한번에)
+alignment_compute_steps="${ALIGNMENT_COMPUTE_STEPS:-10}" #gradient 자체를 몇 step마다 계산할지
 regularization_factor="${REGULARIZATION_FACTOR:-1e-5}"
 target_layer_ids="${TARGET_LAYER_IDS:-[10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]}"
+#format hard gating: format 실패 샘플을 weight optimization에서 제외
+#True: format_score=0이면 모든 개별 reward를 0으로 마스킹, valid_ratio < min_valid_ratio이면 alignment 스킵
+use_format_hard_gating="${USE_FORMAT_HARD_GATING:-True}"
+#alignment 계산 최소 format 통과 비율 (이 비율 미만이면 alignment 스킵)
+min_valid_ratio="${MIN_VALID_RATIO:-0.3}"
 
-experiment_name="${EXPERIMENT_NAME:-weight_optimization_LNS}"
+
+
 
 # 배치 크기 설정
 # - train_batch_size: 원본 프롬프트 수
 # - n_agent: 프롬프트당 생성할 응답 수
-train_batch_size="${TRAIN_BATCH_SIZE:-64}"
-ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE:-16}"
-ppo_micro_batch_size_per_gpu="${PPO_MICRO_BATCH_SIZE_PER_GPU:-8}"
-log_prob_micro_batch_size_per_gpu="${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-8}"
-n_agent="${ROLLOUT_N:-8}"
+train_batch_size=64
+ppo_mini_batch_size=16
+ppo_micro_batch_size_per_gpu=8
+log_prob_micro_batch_size_per_gpu=8
+n_agent=8
 
 # 기타 설정
 tensor_model_parallel_size=1
-max_turns="${MAX_TURNS:-10}"
+max_turns=10
 
 # Retriever 설정
 search_url="${SEARCH_URL:-http://163.239.28.21:5002/search}"
@@ -103,8 +112,15 @@ PROJECT_DIR="$(pwd)"
 CONFIG_PATH="$PROJECT_DIR/verl/experimental/agent_loop/config"
 RUN_TS=$(date +%m%d_%H%M)
 
-TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/slidevqa_train.parquet}"
-VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/slidevqa_val.parquet}"
+#base promt choice
+export LNS_STATIC_MEM_BASE_PROMPT="${LNS_STATIC_MEM_BASE_PROMPT:-$PROJECT_DIR/verl/tools/LNS/prompt/static_mem_prompt_base_test5.txt}"
+
+#데이터 설정
+TRAIN_DATA="${TRAIN_DATA:-${PROJECT_DIR}/data/rag/lns_rag_mixed_train.parquet}"
+VAL_DATA="${VAL_DATA:-${PROJECT_DIR}/data/rag/lns_MADQA_val.parquet}"
+
+# checkpoint 저장
+best_ckpt_top_k="${BEST_CKPT_TOP_K:-2}"
 
 async_reward_overrides=()
 if [ "${ASYNC_REWARD:-0}" -eq 1 ]; then
@@ -114,6 +130,7 @@ if [ "${ASYNC_REWARD:-0}" -eq 1 ]; then
     )
 fi
 
+# [수정 의도] optimization CLI 인자에서 사용되지 않는 use_self_alignment_term 전달을 제거해 실행 설정을 단순화함
 python3 -m verl.trainer.main_ppo \
     --config-path="$CONFIG_PATH" \
     --config-name='search_multiturn_grpo' \
@@ -123,7 +140,8 @@ python3 -m verl.trainer.main_ppo \
     +custom_reward_function.reward_names="$reward_names" \
     +custom_reward_function.weights="$initial_weights" \
     +custom_reward_function.alignment_reward_names="$alignment_reward_names" \
-    +custom_reward_function.use_self_alignment_term="$use_self_alignment_term" \
+    +custom_reward_function.use_format_hard_gating="$use_format_hard_gating" \
+    +custom_reward_function.min_valid_ratio="$min_valid_ratio" \
     algorithm.adv_estimator=grpo \
     data.train_batch_size=$train_batch_size \
     data.val_batch_size=64 \
@@ -136,15 +154,19 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=0.285 \
     actor_rollout_ref.actor.grad_clip=1.0 \
+    actor_rollout_ref.actor.policy_loss.loss_mode=gspo \
+    actor_rollout_ref.actor.loss_agg_mode=seq-mean-token-mean \
+    actor_rollout_ref.actor.clip_ratio=0.2 \
+    actor_rollout_ref.actor.clip_ratio_low=0.0003 \
+    actor_rollout_ref.actor.clip_ratio_high=0.0004 \
     +actor_rollout_ref.actor.weight_accumulation_steps="$weight_accumulation_steps" \
+    +actor_rollout_ref.actor.alignment_compute_steps="$alignment_compute_steps" \
     +actor_rollout_ref.actor.regularization_factor="$regularization_factor" \
     +actor_rollout_ref.actor.target_layer_ids="$target_layer_ids" \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.ppo_mini_batch_size=$ppo_mini_batch_size \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$ppo_micro_batch_size_per_gpu \
-    actor_rollout_ref.actor.use_kl_loss=True \
-    actor_rollout_ref.actor.kl_loss_coef=0.001 \
-    actor_rollout_ref.actor.kl_loss_type=low_var_kl \
+    actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.entropy_coeff=0 \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
@@ -163,8 +185,8 @@ python3 -m verl.trainer.main_ppo \
     trainer.critic_warmup=0 \
     trainer.val_before_train=True \
     trainer.logger='["console","wandb"]' \
-    trainer.rollout_data_dir=./logs/${experiment_name}_rollout_${RUN_TS} \
-    trainer.validation_data_dir=./logs/${experiment_name}_val_${RUN_TS} \
+    trainer.rollout_data_dir=./logs/dynamic_weight_test/${experiment_name}_rollout_${RUN_TS} \
+    trainer.validation_data_dir=./logs/dynamic_weight_test/${experiment_name}_val_${RUN_TS} \
     trainer.project_name=$project_name \
     trainer.experiment_name=$experiment_name \
     trainer.n_gpus_per_node=$n_gpus \
