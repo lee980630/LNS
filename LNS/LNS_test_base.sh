@@ -41,7 +41,7 @@ sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 
 #phase 설정
 experiment_name="${EXPERIMENT_NAME:-LNS_base}"
-project_name='LNS'
+project_name='baseline_LNS_ablation'
 # 모델 경로 (필요 시 환경변수/override로 변경)
 model_path="Qwen/Qwen3-VL-8B-Instruct"
 
@@ -69,7 +69,7 @@ search_url="http://163.239.28.21:5002/search"
 allow_revisit_top_seen_page="${ALLOW_REVISIT_TOP_SEEN_PAGE:-true}"
 
 #Total max response length
-single_turn_max_response_length=768
+single_turn_max_response_length=512
 total_max_response_length=$((single_turn_max_response_length * max_turns))
 
 # Frozen Generator 설정 (Phase 2)
@@ -157,14 +157,14 @@ python3 -m verl.trainer.main_ppo \
     trainer.critic_warmup=0 \
     trainer.val_before_train=False \
     trainer.logger='["console","wandb"]' \
-    trainer.rollout_data_dir=./logs/${experiment_name}_rollout_${RUN_TS} \
-    trainer.validation_data_dir=./logs/${experiment_name}_val_${RUN_TS} \
+    trainer.rollout_data_dir=./logs/ablation/${experiment_name}_rollout_${RUN_TS} \
+    trainer.validation_data_dir=./logs/ablation/${experiment_name}_val_${RUN_TS} \
     trainer.project_name=$project_name \
     trainer.experiment_name=$experiment_name \
     trainer.n_gpus_per_node=$n_gpus \
     trainer.nnodes=1 \
     trainer.save_freq=10 \
-    trainer.test_freq=100 \
+    trainer.test_freq=10 \
     trainer.best_ckpt_top_k=$best_ckpt_top_k \
     data.train_files="$TRAIN_DATA" \
     data.val_files="$VAL_DATA"  \

@@ -590,7 +590,8 @@ class ToolAgentLoop(AgentLoopBase):
         }
 
         socks5_proxy = os.getenv("FROZEN_SOCKS5_PROXY")
-        max_retries = 3
+        # [수정 의도] local frozen generator 요청의 일시적 실패를 더 흡수하도록 재시도 횟수를 5회로 확대
+        max_retries = 5
 
         async with self._frozen_gen_semaphore:
             for attempt in range(max_retries):

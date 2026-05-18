@@ -12,6 +12,7 @@
 **/lsm_tmp
 AGENTS.md
 CLAUDE.md
+.claude
 **/dynamic_weight/
 # === 2. Data & Logs (Project Specific) ===
 /data/

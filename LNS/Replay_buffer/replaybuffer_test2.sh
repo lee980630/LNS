@@ -6,7 +6,8 @@ set -x
 # n_agent
 # 실험 이름
 # oom 확인
-# test 
+# test
+# +algorithm.m2_replay.buffer.max_query_groups=256
 # =============================================================================
 export ASYNC_REWARD=1
 
@@ -40,7 +41,7 @@ sglang_attention_backend="${SGLANG_ATTENTION_BACKEND:-triton}"
 sglang_mm_attention_backend="${SGLANG_MM_ATTENTION_BACKEND:-triton_attn}"
 
 #phase 설정
-experiment_name="${EXPERIMENT_NAME:-replay_buffer_test_baseline}"
+experiment_name="${EXPERIMENT_NAME:-test2_replay_buffer}"
 project_name='replay_buffer_test'
 # 모델 경로 (필요 시 환경변수/override로 변경)
 model_path="Qwen/Qwen3-VL-8B-Instruct"
@@ -69,7 +70,7 @@ search_url="http://163.239.28.21:5002/search"
 allow_revisit_top_seen_page="${ALLOW_REVISIT_TOP_SEEN_PAGE:-true}"
 
 #Total max response length
-single_turn_max_response_length=768
+single_turn_max_response_length=512
 total_max_response_length=$((single_turn_max_response_length * max_turns))
 
 # Frozen Generator 설정 (Phase 2)
@@ -113,6 +114,22 @@ if [ "${ASYNC_REWARD:-0}" -eq 1 ]; then
     )
 fi
 
+# [추가 의도] replay_buffer_test1 실험에서만 Headroom/Drift replay 분기를 활성화한다.
+m2_replay_overrides=(
+    +algorithm.m2_replay.enable=true
+    +algorithm.m2_replay.tau=0.01
+    +algorithm.m2_replay.buffer.max_query_groups=128
+    +algorithm.m2_replay.schedule.replay_target_groups=16
+    +algorithm.m2_replay.schedule.start_mode=quarter
+    +algorithm.m2_replay.schedule.floor_to_micro_multiple=true
+    +algorithm.m2_replay.selection.mode=zvp
+    +algorithm.m2_replay.selection.zvp_ema_alpha=1.0
+    +algorithm.m2_replay.selection.compute_runtime_zvp=true
+    +algorithm.m2_replay.selection.ingress_filter_mode=rlvr_non_degenerate
+    +algorithm.m2_replay.selection.zvp_mode=sign_only
+    +algorithm.m2_replay.logging.prefix=m2_replay
+)
+
 
 python3 -m verl.trainer.main_ppo \
     --config-path="$CONFIG_PATH" \
@@ -152,19 +169,19 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.multi_turn.phase="phase2" \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=$log_prob_micro_batch_size_per_gpu \
     actor_rollout_ref.ref.fsdp_config.param_offload=True \
-    actor_rollout_ref.rollout.update_weights_bucket_megabytes=4096 \
+    actor_rollout_ref.rollout.update_weights_bucket_megabytes=128 \
     algorithm.use_kl_in_reward=False \
     trainer.critic_warmup=0 \
     trainer.val_before_train=False \
     trainer.logger='["console","wandb"]' \
-    trainer.rollout_data_dir=./logs/${experiment_name}_rollout_${RUN_TS} \
-    trainer.validation_data_dir=./logs/${experiment_name}_val_${RUN_TS} \
+    trainer.rollout_data_dir=./logs/replay/${experiment_name}_rollout_${RUN_TS} \
+    trainer.validation_data_dir=./logs/replay/${experiment_name}_val_${RUN_TS} \
     trainer.project_name=$project_name \
     trainer.experiment_name=$experiment_name \
     trainer.n_gpus_per_node=$n_gpus \
     trainer.nnodes=1 \
-    trainer.save_freq=10 \
-    trainer.test_freq=100 \
+    trainer.save_freq=20 \
+    trainer.test_freq=20 \
     trainer.best_ckpt_top_k=$best_ckpt_top_k \
     data.train_files="$TRAIN_DATA" \
     data.val_files="$VAL_DATA"  \
@@ -179,5 +196,6 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
     retriever.url=$search_url \
     actor_rollout_ref.rollout.multi_turn.tool_settings.allow_revisit_top_seen_page=$allow_revisit_top_seen_page \
+    "${m2_replay_overrides[@]}" \
     "${async_reward_overrides[@]}" \
     "$@"

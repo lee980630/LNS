@@ -45,6 +45,17 @@ from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.config import AlgoConfig
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
+# [추가 의도] m2_replay.enable 분기에서만 Headroom/Drift replay helper를 사용한다.
+from verl.trainer.ppo.m2_replay import QueryGroupReplayBuffer, ReplaySelectionResult, select_replay_groups
+# [추가 의도] replay group 생성과 actor batch 병합을 기본 PPO 경로 밖의 helper로 분리한다.
+from verl.trainer.ppo.m2_replay_adapter import (
+    build_actor_batch_with_replay,
+    build_query_groups_from_onpolicy_batch,
+    compute_actor_batch_metrics,
+    compute_ingress_debug_metrics,
+    derive_ingress_success_band,
+    rebalance_batch_by_attention,
+)
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_throughout_metrics,
@@ -368,7 +379,67 @@ class RayPPOTrainer:
         self.use_prefix_grouper = self.config.actor_rollout_ref.actor.get("use_prefix_grouper", False)
         self.use_legacy_worker_impl = config.trainer.get("use_legacy_worker_impl", "auto")
 
+        # [추가 의도] replay 설정은 명시적으로 enable된 실험에서만 trainer state로 초기화한다.
+        self._init_m2_replay_config()
+
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
+
+    # [추가 의도] 기본 학습 경로를 보존하기 위해 replay 관련 설정을 opt-in state로만 보관한다.
+    def _init_m2_replay_config(self) -> None:
+        m2_cfg = self.config.algorithm.get("m2_replay", None)
+        self.m2_replay_cfg = m2_cfg
+        self.m2_replay_enabled = bool(m2_cfg and m2_cfg.get("enable", False))
+        self.m2_replay_buffer = None
+        self.m2_replay_prefix = "m2_replay"
+        if not self.m2_replay_enabled:
+            return
+
+        buffer_cfg = m2_cfg.get("buffer", {})
+        schedule_cfg = m2_cfg.get("schedule", {})
+        selection_cfg = m2_cfg.get("selection", {})
+        logging_cfg = m2_cfg.get("logging", {})
+
+        self.m2_replay_tau = float(m2_cfg.get("tau", 0.01))
+        self.m2_replay_prefix = str(logging_cfg.get("prefix", "m2_replay"))
+        self.m2_replay_replay_target_groups = int(schedule_cfg.get("replay_target_groups", 16))
+        self.m2_replay_start_mode = str(schedule_cfg.get("start_mode", "quarter"))
+        self.m2_replay_floor_to_micro = bool(schedule_cfg.get("floor_to_micro_multiple", True))
+        self.m2_replay_selection_mode = str(selection_cfg.get("mode", "zvp"))
+        self.m2_replay_ingress_filter_mode = str(selection_cfg.get("ingress_filter_mode", "rlvr_non_degenerate"))
+        self.m2_replay_compute_runtime_zvp = bool(selection_cfg.get("compute_runtime_zvp", True))
+        self.m2_replay_zvp_ema_alpha = float(selection_cfg.get("zvp_ema_alpha", 1.0))
+        self.m2_replay_zvp_weight = float(selection_cfg.get("zvp_weight", 1.0))
+        self.m2_replay_zvp_lambda_neg = float(selection_cfg.get("zvp_lambda_neg", 1.0))
+        self.m2_replay_gate_mode = str(selection_cfg.get("gate_mode", "l2"))
+        self.m2_replay_max_scan = selection_cfg.get("max_scan", None)
+        if self.m2_replay_max_scan is not None:
+            self.m2_replay_max_scan = int(self.m2_replay_max_scan)
+
+        max_query_groups = int(buffer_cfg.get("max_query_groups", 256))
+        seed = int(self.config.data.get("seed", 0) or 0)
+        self.m2_replay_buffer = QueryGroupReplayBuffer(max_query_groups=max_query_groups, seed=seed)
+
+    # [추가 의도] replay metric key에 prefix를 일관되게 붙여 기존 metric namespace와 충돌을 피한다.
+    def _m2_key(self, suffix: str) -> str:
+        return f"{self.m2_replay_prefix}/{suffix}"
+
+    # [추가 의도] buffer가 충분히 찬 뒤 replay selection을 열어 초기 stale/빈 buffer 문제를 줄인다.
+    def _m2_replay_selection_ready(self) -> bool:
+        if not self.m2_replay_enabled or self.m2_replay_buffer is None:
+            return False
+        size = len(self.m2_replay_buffer)
+        capacity = int(self.m2_replay_buffer.max_query_groups)
+        inserted = int(getattr(self.m2_replay_buffer, "_insertion_counter", size))
+        mode = str(self.m2_replay_start_mode).strip().lower()
+        if mode == "immediate":
+            return size > 0
+        if mode == "half":
+            return size >= max((capacity + 1) // 2, 1)
+        if mode == "buffer_full":
+            return size >= capacity
+        if mode == "two_turnovers":
+            return inserted >= 2 * capacity
+        return size >= max((capacity + 3) // 4, 1)
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
         """
@@ -1858,6 +1929,114 @@ class RayPPOTrainer:
             old_log_prob_mfu = 0
         return old_log_prob, old_log_prob_mfu
 
+    # [추가 의도] stored response를 현재 actor policy로 teacher-forced 평가해 drift 계산용 log-prob를 얻는다.
+    def _m2_compute_new_log_probs(self, group_data: DataProto) -> torch.Tensor:
+        new_log_prob_dp, _ = self._compute_old_log_prob(group_data)
+        return new_log_prob_dp.batch["old_log_probs"]
+
+    # [추가 의도] replay selection, same-step append 방지, actor batch concat을 하나의 opt-in hook으로 캡슐화한다.
+    def _m2_build_actor_batch(
+        self,
+        batch: DataProto,
+        metrics: dict[str, float],
+        timing_raw: Optional[dict[str, float]] = None,
+    ) -> DataProto:
+        if not self.m2_replay_enabled or self.m2_replay_buffer is None:
+            return batch
+
+        rollout_n = int(self.config.actor_rollout_ref.rollout.n)
+        success_min, success_max = derive_ingress_success_band(
+            rollout_n=rollout_n,
+            ingress_filter_mode=self.m2_replay_ingress_filter_mode,
+        )
+        # [추가 의도] replay ingress 직전 batch가 score/uid 기준으로 어떻게 보이는지 기록해 success band 불일치 원인을 추적한다.
+        metrics.update(
+            compute_ingress_debug_metrics(
+                batch=batch,
+                expected_group_size=rollout_n,
+                success_count_min=success_min,
+                success_count_max=success_max,
+                prefix=self._m2_key("debug"),
+            )
+        )
+        with marked_timer("m2_prepare_onpolicy_groups", timing_raw, color="yellow"):
+            group_build_result = build_query_groups_from_onpolicy_batch(
+                batch=batch,
+                expected_group_size=rollout_n,
+                insertion_step=int(self.global_steps),
+                success_count_min=success_min,
+                success_count_max=success_max,
+                zvp_lambda_neg=self.m2_replay_zvp_lambda_neg,
+                compute_zvp_stats=self.m2_replay_selection_mode == "zvp",
+            )
+
+        onpolicy_ingress_groups = group_build_result.groups
+        metrics[self._m2_key("buffer/new_groups")] = float(len(onpolicy_ingress_groups))
+        metrics[self._m2_key("buffer/skipped_incomplete")] = float(group_build_result.skipped_incomplete)
+        metrics[self._m2_key("buffer/skipped_missing_train_keys")] = float(group_build_result.skipped_missing_train_keys)
+        metrics[self._m2_key("buffer/skipped_by_success_band")] = float(group_build_result.skipped_by_success_band)
+
+        selection_ready = self._m2_replay_selection_ready()
+        replay_target_groups = int(self.m2_replay_replay_target_groups) if selection_ready else 0
+        if selection_ready:
+            selection = select_replay_groups(
+                buffer=self.m2_replay_buffer,
+                target_groups=replay_target_groups,
+                tau=self.m2_replay_tau,
+                compute_new_log_probs_fn=self._m2_compute_new_log_probs,
+                max_scan=self.m2_replay_max_scan if self.m2_replay_max_scan is not None else len(self.m2_replay_buffer),
+                current_step=int(self.global_steps),
+                selection_mode=self.m2_replay_selection_mode,
+                zvp_weight=self.m2_replay_zvp_weight,
+                zvp_lambda_neg=self.m2_replay_zvp_lambda_neg,
+                compute_runtime_zvp=self.m2_replay_compute_runtime_zvp,
+                update_zvp_after_scan=True,
+                timing_raw=timing_raw,
+                gate_mode=self.m2_replay_gate_mode,
+            )
+        else:
+            selection = ReplaySelectionResult([], 0, replay_target_groups, 0, 0, 0)
+        metrics.update(selection.to_metrics(prefix=self.m2_replay_prefix))
+
+        replay_groups = selection.selected_groups
+        if self.m2_replay_floor_to_micro and replay_groups:
+            micro_rows = int(self.config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu) * max(
+                int(self.resource_pool_manager.get_n_gpus()), 1
+            )
+            micro_groups = max(micro_rows // max(rollout_n, 1), 1)
+            used_groups = (len(replay_groups) // micro_groups) * micro_groups
+            replay_groups = replay_groups[:used_groups]
+
+        # [추가 의도] 현재 step ingress는 selection 이후 append해 same-step replay를 방지한다.
+        self.m2_replay_buffer.append_groups(onpolicy_ingress_groups)
+        metrics[self._m2_key("buffer/size")] = float(len(self.m2_replay_buffer))
+        metrics[self._m2_key("selection/replay_used")] = float(len(replay_groups))
+        metrics[self._m2_key("selection/used_zvp_mean")] = (
+            float(sum(float(group.zvp_score) for group in replay_groups) / len(replay_groups)) if replay_groups else 0.0
+        )
+
+        actor_batch = build_actor_batch_with_replay(onpolicy_batch=batch, replay_groups=replay_groups)
+        actor_dp_size = self._get_dp_size(self.actor_rollout_wg, "actor")
+        metrics.update(
+            rebalance_batch_by_attention(
+                actor_batch,
+                k_partitions=actor_dp_size,
+                logging_prefix=self._m2_key("actor_batch_seqlen"),
+            )
+        )
+        metrics.update(compute_actor_batch_metrics(actor_batch, prefix=self._m2_key("actor_batch")))
+        actor_batch.meta_info = dict(batch.meta_info)
+        if actor_batch.batch is not None and "attention_mask" in actor_batch.batch.keys():
+            actor_batch.meta_info["global_token_num"] = torch.sum(actor_batch.batch["attention_mask"], dim=-1).tolist()
+        if "multi_modal_inputs" in actor_batch.non_tensor_batch:
+            images_seqlens_all = []
+            for multi_modal_input in actor_batch.non_tensor_batch["multi_modal_inputs"]:
+                if "image_grid_thw" not in multi_modal_input.keys():
+                    continue
+                images_seqlens_all.extend(multi_modal_input["images_seqlens"].tolist())
+            actor_batch.meta_info["images_seqlens"] = images_seqlens_all
+        return actor_batch
+
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
@@ -2233,7 +2412,9 @@ class RayPPOTrainer:
                     if self.config.trainer.critic_warmup <= self.global_steps:
                         # update actor
                         with marked_timer("update_actor", timing_raw, color="red"):
-                            actor_output = self._update_actor(batch)
+                            # [추가 의도] replay가 켜진 실험에서만 actor update batch를 replay+fresh로 교체한다.
+                            actor_train_batch = self._m2_build_actor_batch(batch, metrics, timing_raw)
+                            actor_output = self._update_actor(actor_train_batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 

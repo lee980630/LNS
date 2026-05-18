@@ -29,6 +29,8 @@ from torch.distributed.tensor import DTensor
 import verl.utils.torch_functional as verl_F
 from verl import DataProto
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+# [추가 의도] replay row 여부를 actor update까지 전달해 GSPO old_log_probs fast path를 안전하게 분기한다.
+from verl.trainer.ppo.m2_replay_adapter import M2_REPLAY_SOURCE_KEY
 from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, unpad_input
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
@@ -437,6 +439,9 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("rollout_is_weights")
         if "rollout_log_probs" in data.batch.keys():
             select_keys.append("rollout_log_probs")
+        # [추가 의도] replay source flag를 policy loss 계산 직전까지 보존해 replay 포함 여부를 판단한다.
+        if M2_REPLAY_SOURCE_KEY in data.batch.keys():
+            select_keys.append(M2_REPLAY_SOURCE_KEY)
 
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
         non_tensor_select_keys = []
@@ -581,7 +586,9 @@ class DataParallelPPOActor(BasePPOActor):
         # See PPO paper for details. https://arxiv.org/abs/1707.06347
         mini_batches = data.split(self.config.ppo_mini_batch_size)
 
-        on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1
+        # [추가 의도] replay row가 있으면 저장된 generation-time old_log_probs를 GSPO 기준으로 유지한다.
+        has_m2_replay = M2_REPLAY_SOURCE_KEY in data.batch.keys() and bool(data.batch[M2_REPLAY_SOURCE_KEY].any().item())
+        on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1 and not has_m2_replay
 
         metrics = {
             "actor/pg_loss": 0.0,
@@ -721,7 +728,9 @@ class DataParallelPPOActor(BasePPOActor):
         data = self._select_policy_training_data(data)
 
         mini_batches = data.split(self.config.ppo_mini_batch_size)
-        on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1
+        # [추가 의도] replay row가 있으면 gradient-only 경로에서도 old_log_probs 재계산 fast path를 끈다.
+        has_m2_replay = M2_REPLAY_SOURCE_KEY in data.batch.keys() and bool(data.batch[M2_REPLAY_SOURCE_KEY].any().item())
+        on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1 and not has_m2_replay
         num_backward_steps = max(1, self.config.ppo_epochs * len(mini_batches))
 
         self.actor_optimizer.zero_grad()
